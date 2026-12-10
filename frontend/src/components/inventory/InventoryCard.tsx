@@ -1,9 +1,21 @@
 "use client";
 
 import React from "react";
+import Image from "next/image";
 import { Clock, Edit3, Eye, Snowflake, Trash2 } from "lucide-react";
+import { api } from "@/lib/api";
 import type { InventoryLot } from "@/lib/types";
 import { Button, Card, StatusIndicator, type StatusTone } from "@/components/ui/primitives";
+
+const CATEGORY_THUMBS: Record<string, { src: string; alt: string }> = {
+  bakery: { src: "/media/bakery-trays.jpg", alt: "Fresh bakery bread" },
+  produce: { src: "/media/fresh-vegetables.jpg", alt: "Fresh surplus produce" },
+  prepared_meals: { src: "/media/prepared-meals.jpg", alt: "Prepared food trays" },
+  groceries: { src: "/media/grocery-produce.jpg", alt: "Packaged grocery surplus" },
+  dairy: { src: "/media/warehouse-shelves.jpg", alt: "Chilled warehouse inventory" },
+  frozen_goods: { src: "/media/warehouse-shelves.jpg", alt: "Frozen warehouse goods" },
+  beverages: { src: "/media/warehouse-shelves.jpg", alt: "Warehouse beverages" },
+};
 
 export function getExpirySummary(expiresAt: string) {
   const diffHours = (new Date(expiresAt).getTime() - Date.now()) / 3600000;
@@ -34,7 +46,13 @@ export function getExpirySummary(expiresAt: string) {
 
 export function getLotStatusTone(status: string): StatusTone {
   if (status === "completed" || status === "matched") return "success";
-  if (status === "awaiting_approval" || status === "blocked_unsafe" || status === "expired") {
+  if (
+    status === "awaiting_approval" ||
+    status === "blocked_unsafe" ||
+    status === "quarantined" ||
+    status === "expired" ||
+    status === "cancelled"
+  ) {
     return "danger";
   }
   if (status === "partially_allocated" || status === "dispatched") return "warning";
@@ -55,25 +73,57 @@ export function InventoryCard({
   onDelete?: (lot: InventoryLot) => void;
 }) {
   const expiry = getExpirySummary(lot.expires_at);
+  const uploadedPhotos = lot.image_urls || [];
+  const primaryPhoto =
+    uploadedPhotos.length > 0
+      ? api.resolveImageUrl(uploadedPhotos[0])
+      : (CATEGORY_THUMBS[lot.category] || CATEGORY_THUMBS.groceries).src;
 
   return (
     <Card
-      className={`flex flex-col justify-between gap-4 transition-all ${
+      className={`flex flex-col justify-between gap-4 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md ${
         selected
-          ? "border-emerald ring-1 ring-emerald/30 bg-mint-soft/20"
+          ? "border-[#245443] ring-2 ring-[#B6DC76]/60 bg-[#FAF8F2]"
           : expiry.urgent
-          ? "border-amber-300/80 hover:border-emerald"
-          : "hover:border-emerald/70"
+          ? "border-amber-300 bg-gradient-to-br from-white to-amber-50/45 sc-urgency-pulse hover:border-[#245443]"
+          : "border-[#DFDAC8] bg-white hover:border-[#49A078]"
       }`}
     >
       <div className="space-y-3">
         <div className="flex items-start justify-between gap-2.5">
-          <div className="min-w-0">
-            <h3 className="sc-card-title truncate">{lot.title}</h3>
-            <p className="mt-0.5 text-xs text-ink-muted capitalize">
-              {lot.category.replace("_", " ")} •{" "}
-              {lot.servings_estimate ?? Math.round(lot.quantity_kg * 3)} est. servings
-            </p>
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="relative h-12 w-12 shrink-0 overflow-hidden rounded-xl border border-border-subtle bg-surface-muted">
+              {uploadedPhotos.length > 0 ? (
+                <>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={primaryPhoto}
+                    alt={lot.title}
+                    className="h-full w-full object-cover"
+                  />
+                  {uploadedPhotos.length > 1 ? (
+                    <span className="absolute bottom-0.5 right-0.5 rounded bg-[#202923]/85 px-1 text-[9px] font-bold text-[#EAF4D9]">
+                      +{uploadedPhotos.length - 1}
+                    </span>
+                  ) : null}
+                </>
+              ) : (
+                <Image
+                  src={primaryPhoto}
+                  alt={(CATEGORY_THUMBS[lot.category] || CATEGORY_THUMBS.groceries).alt}
+                  fill
+                  sizes="48px"
+                  className="object-cover"
+                />
+              )}
+            </div>
+            <div className="min-w-0">
+              <h3 className="sc-card-title truncate">{lot.title}</h3>
+              <p className="mt-0.5 text-xs text-ink-muted capitalize">
+                {lot.category.replace("_", " ")} •{" "}
+                {lot.servings_estimate ?? Math.round(lot.quantity_kg * 3)} est. servings
+              </p>
+            </div>
           </div>
           <StatusIndicator
             label={lot.status.replace(/_/g, " ")}
@@ -83,8 +133,16 @@ export function InventoryCard({
 
         <div className="grid grid-cols-2 gap-2.5 rounded-xl bg-canvas p-3 text-xs">
           <div>
-            <span className="text-ink-muted block">Quantity</span>
-            <span className="font-semibold text-forest">{lot.quantity_kg} kg</span>
+            <span className="text-ink-muted block">
+              {lot.remaining_kg !== undefined && lot.remaining_kg < lot.quantity_kg
+                ? "Remaining / Total"
+                : "Quantity"}
+            </span>
+            <span className="font-semibold text-forest">
+              {lot.remaining_kg !== undefined && lot.remaining_kg < lot.quantity_kg
+                ? `${lot.remaining_kg} / ${lot.quantity_kg} kg`
+                : `${lot.quantity_kg} kg`}
+            </span>
           </div>
           <div>
             <span className="text-ink-muted block">Storage</span>

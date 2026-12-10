@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -44,10 +45,12 @@ class MapsService:
     GEOCODE_URL = "https://maps.googleapis.com/maps/api/geocode/json"
     OSRM_ROUTE_URL = "https://router.project-osrm.org/route/v1"
     NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
+    POSTAL_PIN_URL = "https://api.postalpincode.in/pincode"
 
     def __init__(self) -> None:
         self._osrm_cache: Dict[Tuple[float, float, float, float, str], Tuple[float, Dict[str, Any]]] = {}
         self._nominatim_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._pincode_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._nominatim_lock = asyncio.Lock()
         self._last_nominatim_ts: float = 0.0
 
@@ -338,10 +341,15 @@ class MapsService:
                 "reason": "Road routing service is currently unreachable.",
             }
 
-    async def search_nominatim(self, query: str, limit: int = 5) -> Dict[str, Any]:
+    async def search_nominatim(
+        self,
+        query: str,
+        limit: int = 5,
+        countrycodes: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Responsible geocoding search via OpenStreetMap Nominatim with caching & rate-limit spacing."""
-        norm_q = " ".join(query.strip().lower().split())
-        if len(norm_q) < 3:
+        norm_q = f"{' '.join(query.strip().lower().split())}|{countrycodes or ''}"
+        if len(query.strip()) < 3:
             return {"available": False, "items": [], "reason": "Enter at least 3 characters to search."}
 
         now = time.monotonic()
@@ -361,18 +369,21 @@ class MapsService:
 
             self._last_nominatim_ts = time.monotonic()
             try:
+                params: Dict[str, Any] = {
+                    "q": query.strip(),
+                    "format": "jsonv2",
+                    "addressdetails": 1,
+                    "limit": min(max(1, limit), 6),
+                }
+                if countrycodes:
+                    params["countrycodes"] = countrycodes
                 async with httpx.AsyncClient(
                     timeout=8.0,
                     headers={"User-Agent": "SurplusConnectAI/1.0 (support@surplusconnect.org)"},
                 ) as client:
                     resp = await client.get(
                         self.NOMINATIM_SEARCH_URL,
-                        params={
-                            "q": query.strip(),
-                            "format": "jsonv2",
-                            "addressdetails": 1,
-                            "limit": min(max(1, limit), 6),
-                        },
+                        params=params,
                     )
                     if resp.status_code != 200:
                         return {
@@ -415,6 +426,135 @@ class MapsService:
                     "items": [],
                     "reason": "Address search unavailable right now. You can click directly on the map to place your pin.",
                 }
+
+    async def lookup_indian_pincode(self, pin_code: str) -> Dict[str, Any]:
+        """Resolves a 6-digit Indian PIN code via live India Post API and geocodes the locality in India."""
+        cleaned = pin_code.strip()
+        if not re.fullmatch(r"\d{6}", cleaned):
+            return {
+                "available": False,
+                "valid_pincode": False,
+                "pin_code": cleaned,
+                "post_offices": [],
+                "coordinates": None,
+                "approximate_location": True,
+                "reason": "Indian PIN codes must contain exactly 6 digits (e.g., 600028).",
+            }
+
+        now = time.monotonic()
+        cached = self._pincode_cache.get(cleaned)
+        if cached and (now - cached[0]) < 86400:
+            return cached[1]
+
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.get(f"{self.POSTAL_PIN_URL}/{cleaned}")
+                if resp.status_code != 200:
+                    return {
+                        "available": False,
+                        "valid_pincode": False,
+                        "pin_code": cleaned,
+                        "post_offices": [],
+                        "coordinates": None,
+                        "approximate_location": True,
+                        "reason": f"India Post API returned HTTP {resp.status_code}. Please try again.",
+                    }
+                raw = resp.json()
+        except Exception as exc:
+            return {
+                "available": False,
+                "valid_pincode": False,
+                "pin_code": cleaned,
+                "post_offices": [],
+                "coordinates": None,
+                "approximate_location": True,
+                "reason": f"India Post PIN lookup service is temporarily unreachable ({exc}).",
+            }
+
+        entry = raw[0] if isinstance(raw, list) and raw else {}
+        if entry.get("Status") != "Success" or not entry.get("PostOffice"):
+            return {
+                "available": True,
+                "valid_pincode": False,
+                "pin_code": cleaned,
+                "post_offices": [],
+                "coordinates": None,
+                "approximate_location": True,
+                "reason": entry.get("Message") or f"No postal records found for PIN code {cleaned}.",
+            }
+
+        post_offices_raw = entry["PostOffice"]
+        post_offices = [
+            {
+                "name": po.get("Name", ""),
+                "branch_type": po.get("BranchType", ""),
+                "delivery_status": po.get("DeliveryStatus", ""),
+                "block": po.get("Block", ""),
+                "district": po.get("District", ""),
+                "division": po.get("Division", ""),
+                "region": po.get("Region", ""),
+                "state": po.get("State", ""),
+                "country": po.get("Country", "India"),
+            }
+            for po in post_offices_raw
+        ]
+        primary = post_offices[0]
+        locality = primary["name"] or primary["block"] or primary["district"]
+        district = primary["district"]
+        state = primary["state"]
+        detected_address = ", ".join(p for p in [locality, district, state, cleaned] if p)
+
+        # Geocode resolved postal area inside India cleanly (never hardcoding PIN coordinates)
+        coords: Optional[Dict[str, Any]] = None
+        geocode_warning: Optional[str] = None
+        for query_variant in (
+            f"{locality}, {district}, {state}, {cleaned}, India",
+            f"{district}, {state}, {cleaned}, India",
+            f"{cleaned}, India",
+        ):
+            geo = await self.search_nominatim(query_variant, limit=2, countrycodes="in")
+            if geo.get("available") and geo.get("items"):
+                top = geo["items"][0]
+                coords = {
+                    "lat": round(float(top["lat"]), 6),
+                    "lng": round(float(top["lng"]), 6),
+                    "display_name": top.get("display_name"),
+                }
+                break
+
+        if coords is None:
+            # Optional Google Geocoding fallback if configured
+            google_geo = await self.geocode_address(f"{detected_address}, India")
+            if google_geo:
+                coords = {
+                    "lat": round(float(google_geo["lat"]), 6),
+                    "lng": round(float(google_geo["lng"]), 6),
+                    "display_name": google_geo.get("formatted_address"),
+                }
+            else:
+                geocode_warning = (
+                    "Postal locality resolved from India Post, but exact coordinates could not be retrieved automatically. "
+                    "Click directly on the India map below to drop your exact pickup pin."
+                )
+
+        result = {
+            "available": True,
+            "valid_pincode": True,
+            "pin_code": cleaned,
+            "locality": locality,
+            "district": district,
+            "state": state,
+            "detected_address": detected_address,
+            "post_offices": post_offices,
+            "coordinates": coords,
+            "approximate_location": True,
+            "geocode_warning": geocode_warning,
+            "reason": None,
+        }
+        if len(self._pincode_cache) >= 500:
+            self._pincode_cache.clear()
+        self._pincode_cache[cleaned] = (now, result)
+        return result
 
 
 maps_service = MapsService()

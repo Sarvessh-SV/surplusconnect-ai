@@ -85,16 +85,16 @@ function buildMarkerIcon(
   const isPending = kind === "fallback_org" || (kind === "organization" && matchStatus === "pending");
   const bg =
     kind === "donor"
-      ? "#0f3d2e"
+      ? "#344B3C"
       : kind === "hub"
-      ? "#0369a1"
+      ? "#202923"
       : isPending
-      ? "#d97706"
-      : "#059669";
+      ? "#D97706"
+      : "#4B7349";
 
   const ring = selected
-    ? "0 0 0 6px rgba(16, 185, 129, 0.32), 0 8px 18px rgba(9, 41, 31, 0.32)"
-    : "0 4px 10px rgba(9, 41, 31, 0.24)";
+    ? "0 0 0 6px rgba(163, 214, 92, 0.45), 0 8px 18px rgba(32, 41, 35, 0.28)"
+    : "0 4px 10px rgba(32, 41, 35, 0.24)";
 
   const IconEl =
     kind === "donor" ? (
@@ -223,11 +223,11 @@ export default function LeafletNetworkCanvas({
             center={[donorAnchor.location.lat, donorAnchor.location.lng]}
             radius={primaryRadiusKm * 1000}
             pathOptions={{
-              color: "#059669",
+              color: "#344B3C",
               weight: 1.5,
               dashArray: "5 5",
-              fillColor: "#10b981",
-              fillOpacity: 0.06,
+              fillColor: "#A3D65C",
+              fillOpacity: 0.09,
             }}
           />
         ) : null}
@@ -263,7 +263,7 @@ export default function LeafletNetworkCanvas({
               key={route.id}
               positions={route.roadPoints}
               pathOptions={{
-                color: isHighlighted ? "#0f3d2e" : isConfirmed ? "#059669" : "#10b981",
+                color: isHighlighted ? "#202923" : isConfirmed ? "#344B3C" : "#6F9E42",
                 weight: isHighlighted ? 5.5 : isConfirmed ? 4 : 3.5,
                 opacity: dimUnrelated ? 0.28 : isConfirmed ? 0.92 : 0.85,
                 dashArray: isConfirmed ? undefined : "8 6",

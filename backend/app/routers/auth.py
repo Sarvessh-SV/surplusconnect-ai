@@ -27,12 +27,21 @@ from app.models.schemas import (
     ResetPasswordRequest,
     UserPublic,
     UserRole,
+    VehicleProfileUpdateRequest,
 )
+from app.auth import require_roles
+from app.security import rate_limit, sanitize_text
+from app.services.notification_service import notification_service
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
 
-@router.post("/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/register",
+    response_model=AuthResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit("auth_register", max_requests=10, window_seconds=60))],
+)
 async def register(payload: RegisterRequest) -> AuthResponse:
     if payload.role == UserRole.ADMIN:
         raise HTTPException(
@@ -50,24 +59,27 @@ async def register(payload: RegisterRequest) -> AuthResponse:
 
     now = datetime.now(timezone.utc)
     user_id = f"user-{payload.role.value[:3]}-{uuid.uuid4().hex[:8]}"
+    # Delivery partners require explicit admin safety/cold-chain verification before dispatching
+    initial_verified = payload.role != UserRole.DELIVERY_PARTNER
+
     user_doc: Dict[str, Any] = {
         "id": user_id,
         "email": payload.email.lower(),
         "password_hash": hash_password(payload.password),
-        "full_name": payload.full_name,
+        "full_name": sanitize_text(payload.full_name, 120) or payload.full_name,
         "role": payload.role.value,
-        "organization_name": payload.organization_name,
-        "phone": payload.phone,
-        "service_area": payload.service_area,
-        "verified": True,
+        "organization_name": sanitize_text(payload.organization_name, 160) or payload.organization_name,
+        "phone": sanitize_text(payload.phone, 40),
+        "service_area": sanitize_text(payload.service_area, 160),
+        "verified": initial_verified,
         "location": payload.location.model_dump(),
-        "business_type": payload.business_type,
-        "organization_type": payload.organization_type,
+        "business_type": sanitize_text(payload.business_type, 80),
+        "organization_type": sanitize_text(payload.organization_type, 80),
         "storage_capabilities": [s.value for s in payload.storage_capabilities],
         "daily_capacity_kg": payload.daily_capacity_kg,
         "urgency_bias": 0.75,
         "monthly_logistics_budget_usd": 180.0,
-        "vehicle_type": payload.vehicle_type,
+        "vehicle_type": sanitize_text(payload.vehicle_type, 80),
         "vehicle_capacity_kg": payload.vehicle_capacity_kg,
         "cold_chain_certified": payload.cold_chain_certified,
         "paypal_payout_email": payload.paypal_payout_email or payload.email.lower(),
@@ -83,17 +95,32 @@ async def register(payload: RegisterRequest) -> AuthResponse:
             "actor_role": payload.role.value,
             "action": "user_registered",
             "target_id": user_id,
-            "details": f"Registered {payload.role.value}: {payload.organization_name}",
+            "details": f"Registered {payload.role.value}: {user_doc['organization_name']} (verified={initial_verified})",
             "created_at": now,
         }
     )
+    if not initial_verified:
+        await notification_service.notify_role(
+            role="admin",
+            notif_type="partner_verification_needed",
+            title="New delivery partner awaiting verification",
+            message=f"{user_doc['organization_name']} ({user_doc['full_name']}) registered as a delivery partner and needs admin review.",
+            link_path="/dashboard/admin",
+            entity_id=user_id,
+            db=db,
+            persist=False,
+        )
     await db_manager.maybe_persist()
 
     token = create_access_token(user_id, user_doc["email"], payload.role)
     return AuthResponse(access_token=token, user=serialize_user(user_doc))
 
 
-@router.post("/login", response_model=AuthResponse)
+@router.post(
+    "/login",
+    response_model=AuthResponse,
+    dependencies=[Depends(rate_limit("auth_login", max_requests=20, window_seconds=60))],
+)
 async def login(payload: LoginRequest) -> AuthResponse:
     db = get_db()
     user = await db["users"].find_one({"email": payload.email.lower()})
@@ -101,6 +128,11 @@ async def login(payload: LoginRequest) -> AuthResponse:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password.",
+        )
+    if user.get("suspended", False):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This account has been suspended by a platform administrator.",
         )
 
     if payload.expected_role is not None and user["role"] != payload.expected_role.value:
@@ -116,7 +148,10 @@ async def login(payload: LoginRequest) -> AuthResponse:
     return AuthResponse(access_token=token, user=serialize_user(user))
 
 
-@router.post("/forgot-password")
+@router.post(
+    "/forgot-password",
+    dependencies=[Depends(rate_limit("auth_forgot", max_requests=8, window_seconds=60))],
+)
 async def forgot_password(payload: ForgotPasswordRequest) -> Dict[str, Any]:
     """Initiates a secure password reset request with a time-limited token stored in DB."""
     db = get_db()
@@ -158,7 +193,10 @@ async def forgot_password(payload: ForgotPasswordRequest) -> Dict[str, Any]:
     }
 
 
-@router.post("/reset-password")
+@router.post(
+    "/reset-password",
+    dependencies=[Depends(rate_limit("auth_reset", max_requests=10, window_seconds=60))],
+)
 async def reset_password(payload: ResetPasswordRequest) -> Dict[str, Any]:
     """Completes a password reset using a valid, non-expired token."""
     db = get_db()
@@ -206,12 +244,18 @@ async def update_my_location(
     """Persists verified map coordinates and street address for the signed-in user."""
     db = get_db()
     now = datetime.now(timezone.utc)
-    new_location = {
+    new_location: Dict[str, Any] = {
         "lat": round(float(payload.lat), 6),
         "lng": round(float(payload.lng), 6),
         "address": payload.address.strip(),
         "city": payload.city.strip(),
     }
+    if payload.pin_code:
+        new_location["pin_code"] = sanitize_text(payload.pin_code, 12)
+    if payload.state:
+        new_location["state"] = sanitize_text(payload.state, 120)
+    if payload.locality:
+        new_location["locality"] = sanitize_text(payload.locality, 160)
 
     await db["users"].update_one(
         {"id": current_user["id"]},
@@ -253,6 +297,47 @@ async def update_my_location(
     return serialize_user(refreshed or {**current_user, "location": new_location})
 
 
+@router.patch("/vehicle-profile", response_model=UserPublic)
+async def update_vehicle_profile(
+    payload: VehicleProfileUpdateRequest,
+    current_user: Dict[str, Any] = Depends(require_roles(UserRole.DELIVERY_PARTNER, UserRole.ADMIN)),
+) -> UserPublic:
+    """Allows delivery partners to maintain vehicle compatibility, capacity, cold-chain, and availability."""
+    db = get_db()
+    now = datetime.now(timezone.utc)
+    updates: Dict[str, Any] = {"updated_at": now}
+    if payload.vehicle_type is not None:
+        updates["vehicle_type"] = sanitize_text(payload.vehicle_type, 80)
+    if payload.vehicle_capacity_kg is not None:
+        updates["vehicle_capacity_kg"] = round(float(payload.vehicle_capacity_kg), 1)
+    if payload.refrigeration_available is not None:
+        updates["refrigeration_available"] = payload.refrigeration_available
+    if payload.cold_chain_certified is not None:
+        updates["cold_chain_certified"] = payload.cold_chain_certified
+    if payload.temperature_monitoring_available is not None:
+        updates["temperature_monitoring_available"] = payload.temperature_monitoring_available
+    if payload.availability_status is not None:
+        updates["availability_status"] = payload.availability_status
+    if payload.paypal_payout_email is not None:
+        updates["paypal_payout_email"] = str(payload.paypal_payout_email).lower()
+
+    await db["users"].update_one({"id": current_user["id"]}, {"$set": updates})
+    await db["audit_logs"].insert_one(
+        {
+            "id": f"audit-{uuid.uuid4().hex[:10]}",
+            "actor_id": current_user["id"],
+            "actor_role": current_user["role"],
+            "action": "vehicle_profile_updated",
+            "target_id": current_user["id"],
+            "details": f"Updated vehicle capabilities: {', '.join(k for k in updates if k != 'updated_at')}",
+            "created_at": now,
+        }
+    )
+    await db_manager.maybe_persist()
+    refreshed = await db["users"].find_one({"id": current_user["id"]})
+    return serialize_user(refreshed or {**current_user, **updates})
+
+
 @router.get("/demo-accounts")
 async def list_demo_accounts() -> Dict[str, Any]:
     """Development-only endpoint disabled in production and whenever dev seeding is off."""
@@ -273,7 +358,7 @@ async def list_demo_accounts() -> Dict[str, Any]:
                 "role": u["role"],
                 "full_name": u["full_name"],
                 "organization_name": u["organization_name"],
-                "city": (u.get("location") or {}).get("city", "San Francisco"),
+                "city": (u.get("location") or {}).get("city", "Unspecified"),
                 "demo_password": DEMO_PASSWORD,
             }
         )

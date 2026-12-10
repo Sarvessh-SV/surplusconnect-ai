@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.ml.demand_forecaster import demand_forecaster
 from app.services.maps_service import haversine_km
@@ -35,8 +35,11 @@ class MatchingEngine:
         radius_limit_km: float,
         is_fallback: bool,
         fallback_tier: Optional[str],
+        demand_profile: Optional[Dict[str, Any]] = None,
+        emergency_boost: float = 0.0,
+        emergency_kg: float = 0.0,
     ) -> Dict[str, Any] | None:
-        if not org.get("verified", False):
+        if not org.get("verified", False) or org.get("suspended", False):
             return None
         org_loc = org.get("location") or {}
         dist_km = haversine_km(
@@ -51,29 +54,50 @@ class MatchingEngine:
         if not is_storage_compatible(lot["storage_requirement"], org.get("storage_capabilities", [])):
             return None
 
+        # Dietary restriction filter from Organization Demand Profile
+        if demand_profile:
+            restrictions = [str(r).strip().lower() for r in (demand_profile.get("dietary_restrictions") or []) if r]
+            allergens = [str(a).strip().lower() for a in (lot.get("allergens") or []) if a]
+            title_desc = f"{lot.get('title', '')} {lot.get('description', '')}".lower()
+            for res in restrictions:
+                core = res.removesuffix("_free").removesuffix("-free").removeprefix("no_").removeprefix("no-")
+                if any(core in al or al in core for al in allergens if core) or (core and core in title_desc):
+                    return None
+
         forecast = demand_forecaster.predict_organization_demand(
             org,
             category=str(lot["category"]),
             active_allocated_kg=active_allocated_kg,
         )
-        remaining_cap = forecast["remaining_capacity_kg"]
+        profile_cap = float((demand_profile or {}).get("storage_capacity_kg") or org.get("daily_capacity_kg") or 120.0)
+        remaining_cap = round(max(0.0, profile_cap - active_allocated_kg), 1)
         if remaining_cap < 3.0:
             return None
 
+        predicted_need = float(forecast["predicted_daily_need_kg"])
+        if demand_profile and demand_profile.get("daily_meal_requirements"):
+            declared_need = max(
+                1.0,
+                float(demand_profile["daily_meal_requirements"]) * 0.40 - float(demand_profile.get("current_stock_kg", 0.0)),
+            )
+            predicted_need = max(predicted_need, declared_need)
+        if emergency_kg > 0:
+            predicted_need = max(predicted_need, emergency_kg)
+
         # Multi-factor match score (0..100)
         proximity_score = max(0.0, 100.0 * (1.0 - (dist_km / max(radius_limit_km, 1.0)) * 0.75))
-        urgency_score = forecast["urgency_score"]
-        demand_fit = min(100.0, (forecast["predicted_daily_need_kg"] / max(float(lot["quantity_kg"]), 1.0)) * 100.0)
+        urgency_score = min(99.5, float(forecast["urgency_score"]) + emergency_boost)
+        demand_fit = min(100.0, (predicted_need / max(float(lot["quantity_kg"]), 1.0)) * 100.0)
         capacity_fit = min(100.0, (remaining_cap / max(float(lot["quantity_kg"]), 1.0)) * 100.0)
 
-        # Category preference boost if org historically needs this food category
-        preferred_cats = org.get("preferred_categories") or []
+        # Category preference boost if org historically or explicitly needs this food category
+        preferred_cats = set(org.get("preferred_categories") or []) | set((demand_profile or {}).get("required_categories") or [])
         cat_bonus = 6.0 if lot["category"] in preferred_cats else 0.0
 
         composite = round(
             min(
                 99.5,
-                0.35 * proximity_score + 0.30 * urgency_score + 0.20 * demand_fit + 0.15 * capacity_fit + cat_bonus,
+                0.35 * proximity_score + 0.30 * urgency_score + 0.20 * demand_fit + 0.15 * capacity_fit + cat_bonus + (emergency_boost * 0.5),
             ),
             1,
         )
@@ -85,10 +109,19 @@ class MatchingEngine:
             "location": org_loc,
             "distance_km": round(dist_km, 2),
             "storage_capabilities": org.get("storage_capabilities", []),
-            "predicted_daily_need_kg": forecast["predicted_daily_need_kg"],
+            "predicted_daily_need_kg": round(predicted_need, 1),
             "remaining_capacity_kg": remaining_cap,
-            "urgency_score": urgency_score,
+            "urgency_score": round(urgency_score, 1),
             "match_score": composite,
+            "emergency_boost_applied": emergency_boost > 0,
+            "scoring_method": "deterministic_multi_factor",
+            "score_breakdown": {
+                "proximity_score": round(proximity_score, 1),
+                "urgency_score": round(urgency_score, 1),
+                "demand_fit_score": round(demand_fit, 1),
+                "capacity_fit_score": round(capacity_fit, 1),
+                "category_bonus": cat_bonus,
+            },
             "is_fallback_match": is_fallback,
             "fallback_tier": fallback_tier,
             "search_radius_km": radius_limit_km,
@@ -107,12 +140,17 @@ class MatchingEngine:
     ) -> Dict[str, Any]:
         """Runs primary matching, multi-org quantity splitting, and Intelligent Fallback Matching."""
         total_qty = float(lot["quantity_kg"])
-        # Account for already active non-declined allocations on this lot
+        # Account for already active non-declined allocations AND exclude organizations that already declined this lot
         existing_allocs = await db["allocations"].find(
             {"inventory_id": lot["id"], "status": {"$ne": "declined"}}
         ).to_list(length=500)
+        declined_allocs = await db["allocations"].find(
+            {"inventory_id": lot["id"], "status": "declined"}
+        ).to_list(length=500)
         already_allocated = sum(float(a["allocated_kg"]) for a in existing_allocs)
-        existing_org_ids = {a["organization_id"] for a in existing_allocs}
+        existing_org_ids = {a["organization_id"] for a in existing_allocs} | {
+            a["organization_id"] for a in declined_allocs
+        }
         needed_qty = round(max(0.0, total_qty - already_allocated), 2)
 
         if needed_qty <= 0.1:
@@ -131,6 +169,16 @@ class MatchingEngine:
             }
 
         orgs = await db["users"].find({"role": "organization", "verified": True}).to_list(length=500)
+        profiles = await db["organization_demand_profiles"].find({}).to_list(length=500)
+        profile_by_org = {p["organization_id"]: p for p in profiles}
+        emergency_reqs = await db["emergency_requests"].find(
+            {"status": "open", "category": str(lot["category"])}
+        ).to_list(length=300)
+        emerg_by_org: Dict[str, float] = {}
+        for er in emergency_reqs:
+            oid = er.get("organization_id")
+            if oid:
+                emerg_by_org[oid] = emerg_by_org.get(oid, 0.0) + float(er.get("required_kg", 0.0))
 
         # Compute current active allocation load per organization
         all_open_allocs = await db["allocations"].find(
@@ -147,6 +195,7 @@ class MatchingEngine:
         for org in orgs:
             if org["id"] in existing_org_ids:
                 continue
+            emg_kg = emerg_by_org.get(org["id"], 0.0)
             cand = self._score_candidate(
                 lot=lot,
                 donor_loc=donor_loc,
@@ -155,6 +204,9 @@ class MatchingEngine:
                 radius_limit_km=primary_radius_km,
                 is_fallback=False,
                 fallback_tier=None,
+                demand_profile=profile_by_org.get(org["id"]),
+                emergency_boost=12.0 if emg_kg > 0 else 0.0,
+                emergency_kg=emg_kg,
             )
             if cand:
                 primary_candidates.append(cand)
@@ -223,6 +275,7 @@ class MatchingEngine:
                 for org in orgs:
                     if org["id"] in existing_org_ids:
                         continue
+                    emg_kg = emerg_by_org.get(org["id"], 0.0)
                     cand = self._score_candidate(
                         lot=lot,
                         donor_loc=donor_loc,
@@ -231,6 +284,9 @@ class MatchingEngine:
                         radius_limit_km=radius,
                         is_fallback=True,
                         fallback_tier=tier_label,
+                        demand_profile=profile_by_org.get(org["id"]),
+                        emergency_boost=12.0 if emg_kg > 0 else 0.0,
+                        emergency_kg=emg_kg,
                     )
                     if cand:
                         tier_candidates.append(cand)

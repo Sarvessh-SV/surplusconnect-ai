@@ -162,14 +162,23 @@ async def test_full_e2e_redistribution_matching_funding_delivery_payout(
     assert delivery["status"] == "pending_funding"
 
     # Step 9-10: Unconfigured PayPal Sandbox fails cleanly with 503 (never faking a live payment!)
+    from app.config import get_settings
     from app.services.paypal_service import paypal_service
 
-    unconf_order = await client.post(
-        "/api/funding/paypal/orders",
-        headers=sponsor_hdrs,
-        json={"campaign_id": camp["id"], "amount_usd": float(camp["required_amount_usd"])},
-    )
-    assert unconf_order.status_code == 503
+    settings = get_settings()
+    orig_id, orig_sec = settings.PAYPAL_CLIENT_ID, settings.PAYPAL_CLIENT_SECRET
+    settings.PAYPAL_CLIENT_ID = ""
+    settings.PAYPAL_CLIENT_SECRET = ""
+    try:
+        unconf_order = await client.post(
+            "/api/funding/paypal/orders",
+            headers=sponsor_hdrs,
+            json={"campaign_id": camp["id"], "amount_usd": float(camp["required_amount_usd"])},
+        )
+        assert unconf_order.status_code == 503
+    finally:
+        settings.PAYPAL_CLIENT_ID = orig_id
+        settings.PAYPAL_CLIENT_SECRET = orig_sec
 
     # Now test PayPal Orders v2 & Payouts v1 endpoint integration with mocked PayPal API methods
     async def mock_create_order(*args, **kwargs):
@@ -560,6 +569,217 @@ async def test_geospatial_network_map_location_update_and_road_route(client: Asy
         assert route_body["distance_km"] > 0
     else:
         assert route_body["geometry"] == []
+
+
+@pytest.mark.asyncio
+async def test_recipient_request_business_approval_notifications_and_concurrency(client: AsyncClient) -> None:
+    import asyncio
+    from app.database import get_db
+
+    donor_hdrs = await login_demo(client, "donor@greenhearthbakery.demo")
+    org_hdrs = await login_demo(client, "org@hopehaven.demo")
+    now = datetime.now(timezone.utc)
+
+    # 1. Business creates lot WITHOUT auto_coordinate so recipients can browse & request directly
+    create_resp = await client.post(
+        "/api/inventory",
+        headers=donor_hdrs,
+        json={
+            "title": "Fresh Sourdough & Ciabatta Cases",
+            "description": "Same-day bakery loaves available for direct NGO pickup requests.",
+            "category": "bakery",
+            "quantity_kg": 40.0,
+            "storage_requirement": "ambient",
+            "expires_at": (now + timedelta(hours=30)).isoformat(),
+            "packaging_type": "Sealed bakery crates",
+            "estimated_retail_value_usd": 200.0,
+            "auto_coordinate": False,
+        },
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    lot_id = create_resp.json()["lot"]["id"]
+
+    # 2. Recipient filters available inventory and submits request
+    browse = await client.get("/api/inventory?available_only=true&category=bakery&search=Ciabatta", headers=org_hdrs)
+    assert browse.status_code == 200
+    assert any(l["id"] == lot_id and l["remaining_kg"] == 40.0 for l in browse.json()["items"])
+
+    # Over-request must fail 422
+    too_much = await client.post(
+        "/api/requests",
+        headers=org_hdrs,
+        json={"inventory_id": lot_id, "requested_kg": 55.0, "urgency_level": "high", "funding_mode": "self_funded"},
+    )
+    assert too_much.status_code == 422
+
+    # Register a 2nd organization without frozen/refrigerated or test valid request
+    req1 = await client.post(
+        "/api/requests",
+        headers=org_hdrs,
+        json={
+            "inventory_id": lot_id,
+            "requested_kg": 25.0,
+            "urgency_level": "critical",
+            "funding_mode": "self_funded",
+            "notes": "Can pick up within 2 hours.",
+        },
+    )
+    assert req1.status_code == 201, req1.text
+    req1_id = req1.json()["request"]["id"]
+
+    # Business received persistent notification
+    biz_notifs = await client.get("/api/notifications?unread_only=true", headers=donor_hdrs)
+    assert biz_notifs.status_code == 200
+    assert any(n["type"] == "request_received" and n["entity_id"] == req1_id for n in biz_notifs.json()["items"])
+
+    # 3. Register a second org to test concurrent approval race protection (25 + 25 > 40 kg!)
+    reg_org2 = await client.post(
+        "/api/auth/register",
+        json={
+            "email": "pantry2@communityrelief.org",
+            "password": "StrongOrgPassword123!",
+            "full_name": "Marcus Chen",
+            "role": "organization",
+            "organization_name": "Bayview Community Pantry",
+            "organization_type": "food_bank",
+            "location": {"lat": 37.752, "lng": -122.418, "address": "2200 Oak St", "city": "San Francisco"},
+            "storage_capabilities": ["ambient", "dry_bulk", "refrigerated"],
+            "daily_capacity_kg": 100.0,
+        },
+    )
+    assert reg_org2.status_code == 201, reg_org2.text
+    org2_hdrs = {"Authorization": f"Bearer {reg_org2.json()['access_token']}"}
+
+    req2 = await client.post(
+        "/api/requests",
+        headers=org2_hdrs,
+        json={"inventory_id": lot_id, "requested_kg": 25.0, "urgency_level": "high", "funding_mode": "self_funded"},
+    )
+    assert req2.status_code == 201, req2.text
+    req2_id = req2.json()["request"]["id"]
+
+    # Concurrent approvals must allow only 1 (25 kg fits, 50 kg does not fit in 40 kg lot)
+    res1, res2 = await asyncio.gather(
+        client.post(f"/api/requests/{req1_id}/decision", headers=donor_hdrs, json={"decision": "approve"}),
+        client.post(f"/api/requests/{req2_id}/decision", headers=donor_hdrs, json={"decision": "approve"}),
+    )
+    codes = sorted([res1.status_code, res2.status_code])
+    assert codes == [200, 409], f"Expected [200, 409] under concurrent approval, got {codes}"
+
+    # Verify NGO received persistent approval notification and can mark read
+    org_notifs = await client.get("/api/notifications", headers=org_hdrs)
+    assert org_notifs.status_code == 200
+    assert org_notifs.json()["total"] >= 1
+    mark_all = await client.post("/api/notifications/read-all", headers=donor_hdrs)
+    assert mark_all.status_code == 200
+
+    # Verify expiry automation sweeps past-due lots and closes pending requests
+    db = get_db()
+    await db["inventory_lots"].update_one(
+        {"id": lot_id},
+        {"$set": {"expires_at": (now - timedelta(minutes=5)).isoformat()}},
+    )
+    from app.services.automation_service import automation_service
+
+    sweep = await automation_service.sweep_expiry_and_alerts(db)
+    assert sweep["expired_count"] >= 1
+    expired_lot = await db["inventory_lots"].find_one({"id": lot_id})
+    assert expired_lot["status"] == "expired"
+
+
+@pytest.mark.asyncio
+async def test_security_idor_partner_verification_rate_limit_and_webhooks(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.config import Settings
+    from app.services.paypal_service import paypal_service
+
+    # 1. Production config rejects placeholder JWT_SECRET_KEY
+    bad_prod = Settings(APP_ENV="production", JWT_SECRET_KEY="dev-ephemeral-secret-change-in-production-surplusconnect-ai")
+    with pytest.raises(RuntimeError):
+        bad_prod.validate_production_security()
+
+    # 2. Cross-tenant IDOR protection: FreshHarvest cannot inspect GreenHearth's lot detail
+    gh_hdrs = await login_demo(client, "donor@greenhearthbakery.demo")
+    fh_hdrs = await login_demo(client, "donor@freshharvestmarket.demo")
+    admin_hdrs = await login_demo(client, "admin@surplusconnect.demo")
+
+    gh_lots = await client.get("/api/inventory", headers=gh_hdrs)
+    if gh_lots.json()["items"]:
+        gh_lot_id = gh_lots.json()["items"][0]["id"]
+        idor_resp = await client.get(f"/api/inventory/{gh_lot_id}", headers=fh_hdrs)
+        assert idor_resp.status_code == 403
+
+    # Agent runs/approvals & deliveries are empty/scoped for unauthorized partner roles
+    reg_driver = await client.post(
+        "/api/auth/register",
+        json={
+            "email": "unverified.courier@fleet.org",
+            "password": "StrongDriverPass123!",
+            "full_name": "Sam Courier",
+            "role": "delivery_partner",
+            "organization_name": "FastLane Cold Courier",
+            "location": {"lat": 37.77, "lng": -122.41, "address": "500 Howard St", "city": "San Francisco"},
+            "vehicle_type": "refrigerated_van",
+            "vehicle_capacity_kg": 400.0,
+            "cold_chain_certified": True,
+        },
+    )
+    assert reg_driver.status_code == 201, reg_driver.text
+    assert reg_driver.json()["user"]["verified"] is False
+    drv_hdrs = {"Authorization": f"Bearer {reg_driver.json()['access_token']}"}
+    drv_id = reg_driver.json()["user"]["id"]
+
+    # Unverified delivery partner gets empty dispatch list and 403 on assign
+    drv_delivs = await client.get("/api/logistics/deliveries", headers=drv_hdrs)
+    assert drv_delivs.status_code == 200
+    assert drv_delivs.json()["partner_verified"] is False
+    assert drv_delivs.json()["items"] == []
+
+    drv_assign_blocked = await client.post(
+        "/api/logistics/assign",
+        headers=drv_hdrs,
+        json={"allocation_id": "alloc-does-not-matter"},
+    )
+    assert drv_assign_blocked.status_code == 403
+
+    # Admin verifies the new delivery partner
+    ver_resp = await client.post(
+        f"/api/admin/users/{drv_id}/verify",
+        headers=admin_hdrs,
+        json={"verified": True, "notes": "Insurance and refrigeration log approved."},
+    )
+    assert ver_resp.status_code == 200
+    assert ver_resp.json()["user"]["verified"] is True
+
+    # 3. PayPal webhook verification rejects unverified requests cleanly and processes verified events
+    async def mock_verify_fail(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr(paypal_service, "verify_webhook_signature", mock_verify_fail)
+    bad_wh = await client.post("/api/funding/paypal/webhook", json={"event_type": "PAYMENT.CAPTURE.COMPLETED"})
+    assert bad_wh.status_code == 401
+
+    async def mock_verify_ok(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(paypal_service, "verify_webhook_signature", mock_verify_ok)
+    ok_wh = await client.post(
+        "/api/funding/paypal/webhook",
+        json={"id": "WH-TEST-1", "event_type": "PAYMENT.CAPTURE.COMPLETED", "resource": {"id": "CAP-1"}},
+    )
+    assert ok_wh.status_code == 200
+    assert ok_wh.json()["verified"] is True
+
+    # 4. Login rate limit triggers 429 after 20 rapid attempts
+    got_429 = False
+    for _ in range(22):
+        r = await client.post("/api/auth/login", json={"email": "nobody@example.org", "password": "wrong"})
+        if r.status_code == 429:
+            got_429 = True
+            break
+    assert got_429 is True
+
 
 
 

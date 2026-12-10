@@ -61,20 +61,20 @@ function ForgotPasswordContent() {
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-canvas text-ink">
-      <header className="border-b border-border-subtle bg-white/95">
+    <div className="relative min-h-screen flex flex-col bg-[#F5F3EA] text-[#172F28]">
+      <header className="border-b border-[#245443]/40 bg-[#172F28] text-white">
         <div className="mx-auto flex max-w-5xl items-center justify-between px-4 py-3.5 sm:px-6">
           <Link href="/" className="flex items-center gap-2.5">
-            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-forest text-white">
-              <Leaf className="h-5 w-5 text-mint" />
+            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#245443] ring-1 ring-[#B6DC76]/45">
+              <Leaf className="h-5 w-5 text-[#B6DC76]" />
             </span>
-            <span className="text-base font-bold text-forest">
+            <span className="text-base font-bold text-white">
               SurplusConnect AI
             </span>
           </Link>
           <Link
             href={backLoginPath}
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-forest hover:text-emerald"
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#B6DC76] hover:text-white"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
             <span>Back to Sign In</span>

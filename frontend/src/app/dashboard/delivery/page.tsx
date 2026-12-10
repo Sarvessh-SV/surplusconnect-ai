@@ -1,19 +1,21 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useMemo } from "react";
+import Link from "next/link";
+import { motion, useReducedMotion } from "framer-motion";
 import {
-  AlertTriangle,
+  Activity,
+  ArrowRight,
+  Bell,
   CheckCircle2,
   DollarSign,
   Navigation,
-  PackageCheck,
-  ThermometerSnowflake,
+  PackagePlus,
+  ShieldAlert,
   Truck,
+  UserCog,
 } from "lucide-react";
-import { api, ApiError } from "@/lib/api";
-import type { DeliveryRecord } from "@/lib/types";
-import { AppShell } from "@/components/layout/AppShell";
-import { RoleGuard } from "@/components/layout/RoleGuard";
+import { useAuth } from "@/lib/auth-context";
 import {
   Button,
   Card,
@@ -22,501 +24,289 @@ import {
   StatusIndicator,
 } from "@/components/ui/primitives";
 import { KpiCard } from "@/components/ui/KpiCard";
-import { ModalDialog } from "@/components/ui/ModalDialog";
-import { useToast } from "@/components/ui/ToastProvider";
-import { LogisticsMap, type MapMarkerNode, type MapRouteSegment } from "@/components/maps/LogisticsMap";
+import {
+  BusinessErrorBanner,
+  BusinessPageHero,
+  BusinessPageTransition,
+} from "@/components/business/BusinessPageComponents";
+import { useDeliveryWorkspace } from "@/components/delivery/DeliveryWorkspaceContext";
 
-export default function DeliveryDashboardPage() {
-  const { notify } = useToast();
-  const [deliveries, setDeliveries] = useState<DeliveryRecord[]>([]);
-  const [selectedDelivery, setSelectedDelivery] = useState<DeliveryRecord | null>(
-    null
-  );
-  const [confirmOpen, setConfirmOpen] = useState(false);
-  const [confirmDelivery, setConfirmDelivery] = useState<DeliveryRecord | null>(
-    null
-  );
-  const [recipientName, setRecipientName] = useState("");
-  const [tempC, setTempC] = useState("3.2");
-  const [notes, setNotes] = useState("Handed over intact in sealed containers.");
-  const [loading, setLoading] = useState(true);
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+export default function DeliveryOverviewPage() {
+  const { user } = useAuth();
+  const prefersReduced = useReducedMotion();
+  const {
+    deliveries,
+    notifications,
+    partnerVerified,
+    loading,
+    refreshing,
+    errorMsg,
+    metrics,
+    sidebarCounts,
+    refresh,
+  } = useDeliveryWorkspace();
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setErrorMsg(null);
-    try {
-      const res = await api.listDeliveries();
-      setDeliveries(res.items);
-      if (res.items.length > 0 && !selectedDelivery) {
-        setSelectedDelivery(res.items[0]);
-      }
-    } catch (err) {
-      setErrorMsg(
-        err instanceof ApiError
-          ? err.message
-          : "Unable to load delivery assignments."
-      );
-    } finally {
-      setLoading(false);
+  const recentFeed = useMemo(() => {
+    const items: Array<{
+      id: string;
+      title: string;
+      detail: string;
+      time: string;
+      href: string;
+      tone: "success" | "warning" | "info" | "danger";
+    }> = [];
+
+    for (const n of notifications.slice(0, 2)) {
+      items.push({
+        id: `n-${n.id}`,
+        title: n.title,
+        detail: n.message,
+        time: n.created_at,
+        href: "/dashboard/delivery/activity",
+        tone: n.type?.includes("verified") ? "success" : "info",
+      });
     }
-  }, [selectedDelivery]);
-
-  useEffect(() => {
-    void loadData();
-  }, [loadData]);
-
-  const metrics = useMemo(() => {
-    const open = deliveries.filter(
-      (d) => d.status === "ready_for_dispatch" || d.status === "pickup_scheduled"
-    ).length;
-    const inTransit = deliveries.filter(
-      (d) => d.status === "collected" || d.status === "in_transit"
-    ).length;
-    const completed = deliveries.filter((d) => d.status === "delivered").length;
-    const earnings = deliveries
-      .filter((d) => d.status === "delivered")
-      .reduce((sum, d) => sum + (d.estimated_cost_usd || 0), 0);
-    return { open, inTransit, completed, earnings };
-  }, [deliveries]);
-
-  const handleClaimDispatch = async (deliv: DeliveryRecord) => {
-    setBusyId(deliv.id);
-    try {
-      await api.assignDeliveryPartner({ allocation_id: deliv.allocation_id });
-      notify({
-        tone: "success",
-        title: "Assignment claimed",
-        message: `You are assigned to deliver ${deliv.inventory_title}.`,
+    for (const d of deliveries.slice(0, 4)) {
+      items.push({
+        id: `d-${d.id}`,
+        title: `${d.inventory_title} (${d.status.replace(/_/g, " ")})`,
+        detail: `${d.business_name} → ${d.organization_name} • ${d.allocated_kg} kg`,
+        time: d.delivered_at || d.created_at,
+        href:
+          d.status === "delivered"
+            ? "/dashboard/delivery/history"
+            : "/dashboard/delivery/active",
+        tone: d.status === "delivered" ? "success" : "info",
       });
-      await loadData();
-    } catch (err) {
-      notify({
-        tone: "error",
-        title: "Could not claim assignment",
-        message: err instanceof ApiError ? err.message : "Please try again.",
-      });
-    } finally {
-      setBusyId(null);
     }
-  };
+    items.sort((a, b) => new Date(b.time).getTime() - new Date(a.time).getTime());
+    return items.slice(0, 4);
+  }, [notifications, deliveries]);
 
-  const handleStatusStep = async (deliv: DeliveryRecord, nextStatus: string) => {
-    setBusyId(deliv.id);
-    try {
-      await api.updateDeliveryStatus(deliv.id, {
-        status: nextStatus,
-        delivery_notes: `Delivery status updated to ${nextStatus.replace("_", " ")}.`,
-      });
-      notify({
-        tone: "success",
-        title: "Status updated",
-        message: `${deliv.inventory_title} marked as ${nextStatus.replace("_", " ")}.`,
-      });
-      await loadData();
-    } catch (err) {
-      notify({
-        tone: "error",
-        title: "Status update blocked",
-        message: err instanceof ApiError ? err.message : "Please try again.",
-      });
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleSubmitConfirmation = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!confirmDelivery) return;
-    setBusyId(confirmDelivery.id);
-    try {
-      await api.updateDeliveryStatus(confirmDelivery.id, {
-        status: "delivered",
-        recipient_confirmation_name: recipientName.trim(),
-        temperature_verified_c: Number(tempC),
-        delivery_notes: notes.trim(),
-        proof_reference: `POD-${confirmDelivery.id.slice(-6).toUpperCase()}`,
-      });
-      setConfirmOpen(false);
-      setRecipientName("");
-      notify({
-        tone: "success",
-        title: "Delivery confirmed",
-        message: `${confirmDelivery.inventory_title} marked delivered and payout-ready.`,
-      });
-      await loadData();
-    } catch (err) {
-      notify({
-        tone: "error",
-        title: "Confirmation failed",
-        message: err instanceof ApiError ? err.message : "Please review details.",
-      });
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const markers: MapMarkerNode[] = useMemo(() => {
-    const target = selectedDelivery || deliveries[0];
-    if (!target) return [];
-    const confirmed = [
-      "ready_for_dispatch",
-      "pickup_scheduled",
-      "collected",
-      "in_transit",
-      "delivered",
-    ].includes(target.status);
-    return [
-      {
-        id: `${target.id}-pickup`,
-        label: target.business_name,
-        sublabel: `${target.allocated_kg} kg pickup`,
-        quantityLabel: `${target.allocated_kg} kg`,
-        matchStatus: confirmed ? "matched" : "pending",
-        kind: "donor",
-        location: target.pickup_location,
-      },
-      {
-        id: `${target.id}-drop`,
-        label: target.organization_name,
-        sublabel: `${target.allocated_kg} kg drop-off`,
-        quantityLabel: `${target.allocated_kg} kg`,
-        distanceKm: target.route?.distance_km ?? null,
-        matchStatus: confirmed ? "matched" : "pending",
-        kind: "organization",
-        location: target.dropoff_location,
-      },
-    ];
-  }, [selectedDelivery, deliveries]);
-
-  const routes: MapRouteSegment[] = useMemo(() => {
-    const target = selectedDelivery || deliveries[0];
-    if (!target) return [];
-    const confirmed = [
-      "ready_for_dispatch",
-      "pickup_scheduled",
-      "collected",
-      "in_transit",
-      "delivered",
-    ].includes(target.status);
-    return [
-      {
-        id: target.id,
-        label: `${target.inventory_title}: ${target.business_name} → ${target.organization_name}`,
-        donorId: `${target.id}-pickup`,
-        recipientId: `${target.id}-drop`,
-        routeType: confirmed ? "confirmed" : "suggested",
-        distanceKm: target.route?.distance_km ?? null,
-        durationMinutes: target.route?.duration_minutes ?? null,
-        routeSource: target.route?.route_source ?? null,
-        encodedPolyline: target.route?.encoded_polyline,
-        points:
-          target.route?.polyline_points && target.route.polyline_points.length >= 2
-            ? target.route.polyline_points
-            : [
-                { lat: target.pickup_location.lat, lng: target.pickup_location.lng },
-                { lat: target.dropoff_location.lat, lng: target.dropoff_location.lng },
-              ],
-      },
-    ];
-  }, [selectedDelivery, deliveries]);
+  const quickActions = [
+    {
+      title: "Available Pickups",
+      subtitle: "Browse open surplus dispatches ready for collection",
+      image: "/media/couriers-loading.jpg",
+      icon: PackagePlus,
+      badge: `${sidebarCounts.availablePickupsCount} open`,
+      highlight: sidebarCounts.availablePickupsCount > 0,
+      href: "/dashboard/delivery/available",
+    },
+    {
+      title: "My Active Deliveries",
+      subtitle: "Log pickup collection, transit progress & temperature",
+      image: "/media/warehouse-shelves.jpg",
+      icon: Truck,
+      badge: `${sidebarCounts.myActiveCount} in progress`,
+      href: "/dashboard/delivery/active",
+    },
+    {
+      title: "Route & Navigation",
+      subtitle: "View turn-ready delivery maps & multi-stop paths",
+      image: "/media/grocery-produce.jpg",
+      icon: Navigation,
+      badge: "Route planner",
+      href: "/dashboard/delivery/routes",
+    },
+    {
+      title: "Profile & Vehicle",
+      subtitle: "Manage capacity, cold-chain certification & availability",
+      image: "/media/fresh-vegetables.jpg",
+      icon: UserCog,
+      badge: user?.availability_status || "available",
+      href: "/dashboard/delivery/profile",
+    },
+  ];
 
   return (
-    <RoleGuard allowedRoles={["delivery_partner", "admin"]}>
-      <AppShell
-        title="Delivery Assignments"
-        subtitle="Manage active pickups, follow optimized routes, and confirm completed dropoffs."
-      >
-        {errorMsg ? (
-          <div
-            role="alert"
-            className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-200 bg-danger-bg px-4 py-3 text-sm text-danger"
-          >
-            <div className="flex items-center gap-2.5">
-              <AlertTriangle className="h-5 w-5 shrink-0" />
-              <span>{errorMsg}</span>
-            </div>
-            <Button size="sm" variant="outline" onClick={() => void loadData()}>
-              Retry
+    <BusinessPageTransition>
+      <BusinessPageHero
+        eyebrow="Logistics Workspace"
+        title={`Welcome, ${user?.organization_name || user?.full_name || "Courier Partner"}`}
+        description="Claim verified food pickups, monitor cold-chain temperature compliance, follow optimized routes, and track reimbursements."
+        icon={Truck}
+        imageSrc="/media/couriers-loading.jpg"
+        imageAlt="Delivery partner loading insulated food crates"
+        badgeText={partnerVerified ? "Verified Courier" : "Verification Pending"}
+        actions={
+          <Link href="/dashboard/delivery/available">
+            <Button className="bg-[#B6DC76] text-[#172F28] hover:bg-[#c5e58d]">
+              <PackagePlus className="h-4 w-4" />
+              Find Available Pickups
             </Button>
+          </Link>
+        }
+      />
+
+      <BusinessErrorBanner
+        message={errorMsg}
+        onRetry={() => refresh()}
+        retrying={refreshing}
+      />
+
+      {!partnerVerified ? (
+        <div
+          role="status"
+          className="flex items-start gap-3 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3.5 text-sm text-amber-900"
+        >
+          <ShieldAlert className="h-5 w-5 shrink-0 mt-0.5 text-amber-700" />
+          <div>
+            <div className="font-semibold">Administrator Verification Pending</div>
+            <p className="text-xs text-amber-800 mt-0.5">
+              An administrator must verify your vehicle and cold-chain details before open delivery assignments can be claimed.
+            </p>
           </div>
-        ) : null}
+        </div>
+      ) : null}
 
-        {loading && deliveries.length === 0 ? (
-          <DashboardSkeleton />
-        ) : (
-          <>
-            <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              <KpiCard
-                label="Ready for Pickup"
-                value={metrics.open}
-                helper="Awaiting collection"
-                icon={Truck}
-                tone={metrics.open > 0 ? "amber" : "forest"}
-              />
-              <KpiCard
-                label="In Transit"
-                value={metrics.inTransit}
-                helper="Currently active"
-                icon={Navigation}
-                tone="emerald"
-              />
-              <KpiCard
-                label="Completed"
-                value={metrics.completed}
-                helper="Confirmed deliveries"
-                icon={CheckCircle2}
-                tone="emerald"
-              />
-              <KpiCard
-                label="Completed Fees"
-                value={`$${metrics.earnings.toFixed(2)}`}
-                helper="Eligible for payout"
-                icon={DollarSign}
-                tone="forest"
-              />
-            </section>
+      {loading && deliveries.length === 0 ? (
+        <DashboardSkeleton />
+      ) : (
+        <>
+          <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <KpiCard
+              label="Ready for Pickup"
+              value={metrics.open}
+              helper="Open & scheduled pickups"
+              icon={PackagePlus}
+              tone={metrics.open > 0 ? "amber" : "forest"}
+            />
+            <KpiCard
+              label="In Transit"
+              value={metrics.inTransit}
+              helper="Active routes"
+              icon={Navigation}
+              tone="emerald"
+            />
+            <KpiCard
+              label="Completed Deliveries"
+              value={metrics.completed}
+              helper="Verified handovers"
+              icon={CheckCircle2}
+              tone="emerald"
+            />
+            <KpiCard
+              label="Completed Reimbursements"
+              value={`$${metrics.earnings.toFixed(2)}`}
+              helper="Eligible & settled fees"
+              icon={DollarSign}
+              tone="forest"
+            />
+          </section>
 
-            <div className="grid gap-6 lg:grid-cols-12">
-              <Card className="lg:col-span-7 space-y-4">
-                <div className="flex items-center justify-between">
-                  <h2 className="sc-section-title">
-                    Assignments ({deliveries.length})
-                  </h2>
-                </div>
-
-                {deliveries.length === 0 ? (
-                  <EmptyState
-                    icon={Truck}
-                    title="No Active Assignments"
-                    description="New delivery routes will appear here once recipients confirm surplus matches."
-                  />
-                ) : (
-                  <div className="space-y-3">
-                    {deliveries.map((deliv) => (
-                      <div
-                        key={deliv.id}
-                        onClick={() => setSelectedDelivery(deliv)}
-                        className={`cursor-pointer rounded-2xl border p-4 space-y-3 transition-all ${
-                          selectedDelivery?.id === deliv.id
-                            ? "border-emerald bg-mint-soft/30 ring-1 ring-emerald/25"
-                            : "border-border-subtle bg-white hover:border-emerald/70"
-                        }`}
-                      >
-                        <div className="flex flex-wrap items-start justify-between gap-2">
+          <section className="space-y-3">
+            <div>
+              <h2 className="sc-section-title">Quick Actions</h2>
+              <p className="text-xs text-[#52635B]">
+                Manage pickups, routes, and cold-chain vehicle settings.
+              </p>
+            </div>
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              {quickActions.map((act) => {
+                const Icon = act.icon;
+                return (
+                  <Link key={act.title} href={act.href} className="block">
+                    <motion.div
+                      whileHover={prefersReduced ? undefined : { y: -3 }}
+                      className={`group overflow-hidden rounded-2xl border bg-white p-4 text-left shadow-2xs transition-all hover:shadow-md h-full flex flex-col justify-between ${
+                        act.highlight
+                          ? "border-[#49A078] ring-1 ring-[#B6DC76]/50"
+                          : "border-[#DFDAC8] hover:border-[#49A078]"
+                      }`}
+                    >
+                      <div className="space-y-3">
+                        <div className="relative h-24 w-full overflow-hidden rounded-xl bg-[#EAF4D9]/40">
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={act.image}
+                            alt={act.title}
+                            className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
+                          />
+                          <div className="absolute inset-0 bg-gradient-to-t from-[#172F28]/65 via-transparent to-transparent" />
+                          <span className="absolute top-2 right-2 rounded-full bg-[#172F28]/85 px-2.5 py-0.5 text-[10px] font-semibold text-[#B6DC76]">
+                            {act.badge}
+                          </span>
+                        </div>
+                        <div className="flex items-start gap-2.5">
+                          <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#EAF4D9] text-[#245443] group-hover:bg-[#172F28] group-hover:text-[#B6DC76] transition-colors">
+                            <Icon className="h-4 w-4" />
+                          </span>
                           <div className="min-w-0">
-                            <h3 className="sc-card-title">{deliv.inventory_title}</h3>
-                            <p className="text-xs text-ink-muted mt-0.5">
-                              {deliv.business_name} → {deliv.organization_name}
+                            <h3 className="text-sm font-semibold text-[#172F28]">
+                              {act.title}
+                            </h3>
+                            <p className="mt-0.5 text-xs text-[#52635B] leading-snug">
+                              {act.subtitle}
                             </p>
                           </div>
-                          <StatusIndicator
-                            label={deliv.status.replace(/_/g, " ")}
-                            tone={
-                              deliv.status === "delivered"
-                                ? "success"
-                                : deliv.status === "pending_funding"
-                                ? "warning"
-                                : "info"
-                            }
-                          />
-                        </div>
-
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-xl bg-canvas p-3 text-xs">
-                          <div>
-                            <span className="text-ink-muted block">Weight</span>
-                            <strong className="text-forest">{deliv.allocated_kg} kg</strong>
-                          </div>
-                          <div>
-                            <span className="text-ink-muted block">Handling</span>
-                            <strong className="text-forest capitalize">
-                              {deliv.storage_requirement.replace("_", " ")}
-                            </strong>
-                          </div>
-                          <div>
-                            <span className="text-ink-muted block">Est. Time</span>
-                            <strong className="text-forest">
-                              {deliv.route?.duration_minutes ?? "—"} min
-                            </strong>
-                          </div>
-                          <div>
-                            <span className="text-ink-muted block">Delivery Fee</span>
-                            <strong className="text-forest">
-                              ${deliv.estimated_cost_usd.toFixed(2)}
-                            </strong>
-                          </div>
-                        </div>
-
-                        {deliv.recipient_confirmation_name ? (
-                          <div className="rounded-xl bg-mint-soft/50 px-3 py-2 text-xs text-forest">
-                            Signed by <strong>{deliv.recipient_confirmation_name}</strong>
-                            {deliv.temperature_verified_c !== null &&
-                            deliv.temperature_verified_c !== undefined
-                              ? ` • Recorded temp: ${deliv.temperature_verified_c}°C`
-                              : ""}
-                          </div>
-                        ) : null}
-
-                        <div
-                          className="flex flex-wrap gap-2"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          {!deliv.partner_id ? (
-                            <Button
-                              size="sm"
-                              disabled={busyId === deliv.id}
-                              onClick={() => void handleClaimDispatch(deliv)}
-                            >
-                              Claim Assignment
-                            </Button>
-                          ) : null}
-
-                          {deliv.status === "ready_for_dispatch" ||
-                          deliv.status === "pickup_scheduled" ? (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              disabled={busyId === deliv.id}
-                              onClick={() => void handleStatusStep(deliv, "collected")}
-                            >
-                              Mark Collected
-                            </Button>
-                          ) : null}
-
-                          {deliv.status === "collected" ? (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              disabled={busyId === deliv.id}
-                              onClick={() => void handleStatusStep(deliv, "in_transit")}
-                            >
-                              Start Transit
-                            </Button>
-                          ) : null}
-
-                          {(deliv.status === "collected" ||
-                            deliv.status === "in_transit" ||
-                            deliv.status === "pickup_scheduled") &&
-                          deliv.partner_id ? (
-                            <Button
-                              size="sm"
-                              disabled={busyId === deliv.id}
-                              onClick={() => {
-                                setConfirmDelivery(deliv);
-                                setTempC(
-                                  deliv.storage_requirement === "frozen"
-                                    ? "-18.2"
-                                    : deliv.storage_requirement === "refrigerated"
-                                    ? "3.4"
-                                    : "19.0"
-                                );
-                                setConfirmOpen(true);
-                              }}
-                            >
-                              <PackageCheck className="h-4 w-4" />
-                              Confirm Delivery
-                            </Button>
-                          ) : null}
                         </div>
                       </div>
-                    ))}
-                  </div>
-                )}
-              </Card>
+                      <div className="mt-3 flex items-center justify-end text-[11px] font-semibold text-[#245443]">
+                        <span>Open</span>
+                        <ArrowRight className="ml-1 h-3 w-3 transition-transform group-hover:translate-x-0.5" />
+                      </div>
+                    </motion.div>
+                  </Link>
+                );
+              })}
+            </div>
+          </section>
 
-              <div className="lg:col-span-5">
-                <LogisticsMap
-                  center={
-                    selectedDelivery
-                      ? {
-                          lat: selectedDelivery.pickup_location.lat,
-                          lng: selectedDelivery.pickup_location.lng,
-                        }
-                      : undefined
-                  }
-                  markers={markers}
-                  routes={routes}
-                  onLocationUpdated={loadData}
-                />
+          <Card className="border-[#DFDAC8] bg-white space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E3DFD0] pb-3">
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#172F28] text-[#B6DC76]">
+                  <Activity className="h-4 w-4" />
+                </span>
+                <div>
+                  <h2 className="sc-section-title">Recent Delivery Updates</h2>
+                  <p className="text-xs text-[#52635B]">
+                    Recent claimed jobs, transit checkpoints, and notices.
+                  </p>
+                </div>
               </div>
+              <Link href="/dashboard/delivery/activity">
+                <Button size="sm" variant="outline">
+                  <Bell className="h-3.5 w-3.5" />
+                  All Updates
+                </Button>
+              </Link>
             </div>
 
-            <ModalDialog
-              open={confirmOpen}
-              onClose={() => setConfirmOpen(false)}
-              title="Confirm Completed Delivery"
-              subtitle={
-                confirmDelivery
-                  ? `${confirmDelivery.inventory_title} → ${confirmDelivery.organization_name}`
-                  : undefined
-              }
-            >
-              <form onSubmit={handleSubmitConfirmation} className="space-y-4">
-                <div>
-                  <label htmlFor="pod-name" className="block text-xs font-semibold text-forest mb-1.5">
-                    Recipient Signatory Name
-                  </label>
-                  <input
-                    id="pod-name"
-                    type="text"
-                    required
-                    minLength={2}
-                    placeholder="Full name of person receiving items"
-                    value={recipientName}
-                    onChange={(e) => setRecipientName(e.target.value)}
-                    className="w-full rounded-xl border border-border-subtle bg-white px-3.5 py-2.5 text-sm"
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="pod-temp" className="flex items-center gap-1.5 text-xs font-semibold text-forest mb-1.5">
-                    <ThermometerSnowflake className="h-4 w-4 text-emerald" />
-                    Recorded Temperature (°C)
-                  </label>
-                  <input
-                    id="pod-temp"
-                    type="number"
-                    step="0.1"
-                    min={-30}
-                    max={45}
-                    required
-                    value={tempC}
-                    onChange={(e) => setTempC(e.target.value)}
-                    className="w-full rounded-xl border border-border-subtle bg-white px-3.5 py-2.5 text-sm"
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="pod-notes" className="block text-xs font-semibold text-forest mb-1.5">
-                    Delivery Notes
-                  </label>
-                  <textarea
-                    id="pod-notes"
-                    rows={2}
-                    value={notes}
-                    onChange={(e) => setNotes(e.target.value)}
-                    className="w-full rounded-xl border border-border-subtle bg-white px-3.5 py-2 text-sm"
-                  />
-                </div>
-
-                <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2.5 pt-2">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() => setConfirmOpen(false)}
+            {recentFeed.length === 0 ? (
+              <EmptyState
+                icon={Truck}
+                title="No Delivery Activity Yet"
+                description="Claim an open pickup from Available Pickups to begin logging route updates."
+              />
+            ) : (
+              <div className="grid gap-3 md:grid-cols-2">
+                {recentFeed.map((item) => (
+                  <Link
+                    key={item.id}
+                    href={item.href}
+                    className="flex items-start justify-between gap-3 rounded-2xl border border-[#DFDAC8] bg-[#FAF8F2]/80 p-3.5 hover:border-[#49A078] hover:bg-white transition-all"
                   >
-                    Cancel
-                  </Button>
-                  <Button type="submit" disabled={Boolean(busyId)}>
-                    Confirm Delivery
-                  </Button>
-                </div>
-              </form>
-            </ModalDialog>
-          </>
-        )}
-      </AppShell>
-    </RoleGuard>
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-[#172F28] truncate">
+                        {item.title}
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-[#52635B] truncate">
+                        {item.detail}
+                      </p>
+                      <div className="mt-1 text-[10px] text-[#68756D]">
+                        {new Date(item.time).toLocaleString()}
+                      </div>
+                    </div>
+                    <StatusIndicator label={item.tone} tone={item.tone} />
+                  </Link>
+                ))}
+              </div>
+            )}
+          </Card>
+        </>
+      )}
+    </BusinessPageTransition>
   );
 }

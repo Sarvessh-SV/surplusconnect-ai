@@ -59,7 +59,11 @@ def serialize_user(doc: Dict[str, Any]) -> UserPublic:
         vehicle_type=doc.get("vehicle_type"),
         vehicle_capacity_kg=doc.get("vehicle_capacity_kg"),
         cold_chain_certified=doc.get("cold_chain_certified"),
+        refrigeration_available=doc.get("refrigeration_available", bool(doc.get("cold_chain_certified", False))),
+        temperature_monitoring_available=doc.get("temperature_monitoring_available", False),
+        availability_status=doc.get("availability_status", "available"),
         paypal_payout_email=doc.get("paypal_payout_email"),
+        suspended=bool(doc.get("suspended", False)),
         is_demo_seed=bool(doc.get("is_demo_seed", False)),
     )
 
@@ -99,6 +103,11 @@ async def get_current_user(
     user = await db["users"].find_one({"id": user_id})
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User account no longer exists.")
+    if user.get("suspended", False):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This account has been suspended by an administrator.",
+        )
     return user
 
 

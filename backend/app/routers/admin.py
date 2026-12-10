@@ -13,10 +13,12 @@ from app.config import get_settings
 from app.database import db_manager, get_db
 from app.models.schemas import (
     AdminProvisionRequest,
+    AdminSuspendUserRequest,
     AdminUserVerifyRequest,
     StorageHubCreateRequest,
     UserRole,
 )
+from app.services.notification_service import notification_service
 
 router = APIRouter(prefix="/api/admin", tags=["Admin & Governance"])
 
@@ -27,10 +29,11 @@ async def get_admin_overview(
 ) -> Dict[str, Any]:
     db = get_db()
     settings = get_settings()
-    users = await db["users"].find({}).sort("created_at", -1).to_list(length=300)
-    approvals = await db["approval_requests"].find({}).sort("created_at", -1).to_list(length=100)
-    audits = await db["audit_logs"].find({}).sort("created_at", -1).to_list(length=100)
-    deliveries = await db["deliveries"].find({}).sort("created_at", -1).to_list(length=200)
+    pf = settings.prod_filter
+    users = await db["users"].find(pf).sort("created_at", -1).to_list(length=300)
+    approvals = await db["approval_requests"].find(pf).sort("created_at", -1).to_list(length=100)
+    audits = await db["audit_logs"].find(pf).sort("created_at", -1).to_list(length=100)
+    deliveries = await db["deliveries"].find(pf).sort("created_at", -1).to_list(length=200)
 
     return {
         "users": [serialize_user(u).model_dump() for u in users],
@@ -76,6 +79,55 @@ async def verify_or_suspend_user(
             "created_at": now,
         }
     )
+    await notification_service.create(
+        user_id=user_id,
+        notif_type="account_verification",
+        title="Account verification approved" if payload.verified else "Account verification paused",
+        message=(
+            "Your organization/partner profile has been verified by an administrator and can now accept live assignments."
+            if payload.verified
+            else f"Your verification status was paused pending review. {payload.notes or ''}".strip()
+        ),
+        link_path="/dashboard/delivery" if user.get("role") == "delivery_partner" else "/dashboard",
+        entity_id=user_id,
+        db=db,
+        persist=False,
+    )
+    await db_manager.maybe_persist()
+    updated = await db["users"].find_one({"id": user_id})
+    return {"user": serialize_user(updated or user).model_dump()}
+
+
+@router.post("/users/{user_id}/suspend")
+async def suspend_or_reactivate_user(
+    user_id: str,
+    payload: AdminSuspendUserRequest,
+    current_user: Dict[str, Any] = Depends(require_roles(UserRole.ADMIN)),
+) -> Dict[str, Any]:
+    """Suspends or reactivates an account cleanly across JWT authentication and portals."""
+    db = get_db()
+    if user_id == current_user["id"] and payload.suspended:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Administrators cannot suspend their own active account.")
+    user = await db["users"].find_one({"id": user_id})
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+
+    now = datetime.now(timezone.utc)
+    await db["users"].update_one(
+        {"id": user_id},
+        {"$set": {"suspended": payload.suspended, "suspension_reason": payload.reason, "updated_at": now}},
+    )
+    await db["audit_logs"].insert_one(
+        {
+            "id": f"audit-{uuid.uuid4().hex[:10]}",
+            "actor_id": current_user["id"],
+            "actor_role": current_user["role"],
+            "action": "user_suspended" if payload.suspended else "user_reactivated",
+            "target_id": user_id,
+            "details": f"Set suspended={payload.suspended}. {payload.reason or ''}".strip(),
+            "created_at": now,
+        }
+    )
     await db_manager.maybe_persist()
     updated = await db["users"].find_one({"id": user_id})
     return {"user": serialize_user(updated or user).model_dump()}
@@ -95,6 +147,7 @@ async def provision_admin_account(
             detail="An account with this email already exists.",
         )
 
+    settings = get_settings()
     now = datetime.now(timezone.utc)
     admin_id = f"user-adm-{uuid.uuid4().hex[:8]}"
     admin_doc: Dict[str, Any] = {
@@ -107,10 +160,10 @@ async def provision_admin_account(
         "phone": payload.phone,
         "verified": True,
         "location": {
-            "lat": 37.7749,
-            "lng": -122.4194,
+            "lat": 0.0,
+            "lng": 0.0,
             "address": "Platform Operations",
-            "city": "San Francisco",
+            "city": settings.BOOTSTRAP_ADMIN_CITY,
         },
         "storage_capabilities": ["ambient", "dry_bulk", "refrigerated", "frozen"],
         "is_demo_seed": False,

@@ -25,9 +25,11 @@ async def client() -> AsyncGenerator[AsyncClient, None]:
     import app.database as db_mod
     from app.config import get_settings
     from app.main import app
+    from app.security import rate_limiter
     from app.services.seed_service import seed_demo_data
 
     get_settings.cache_clear()
+    rate_limiter.reset()
 
     original_path = db_mod.LOCAL_STORE_PATH
     db_mod.LOCAL_STORE_PATH = TEST_STORE_PATH

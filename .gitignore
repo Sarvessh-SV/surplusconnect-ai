@@ -38,3 +38,6 @@ Thumbs.db
 *.tmp
 backend/data/*.json
 
+
+# Runtime uploaded files
+backend/uploads/

@@ -41,6 +41,7 @@ class SurplusDetectionEngine:
         self._surplus_clf: Pipeline | None = None
         self._urgency_reg: Pipeline | None = None
         self._trained: bool = False
+        self.observed_samples_count: int = 0
         self._train_baseline_models()
 
     def _build_training_data(self) -> tuple[List[Dict[str, Any]], np.ndarray, np.ndarray]:
@@ -232,6 +233,7 @@ class SurplusDetectionEngine:
             f"({hours_until_expiry:.1f}h remaining)."
         )
         safety_status = "requires_human_review" if requires_safety_approval else "safe"
+        training_mode = "hybrid_observed" if self.observed_samples_count >= 10 else "synthetic_baseline_prior"
 
         return {
             "is_eligible": True,
@@ -243,6 +245,8 @@ class SurplusDetectionEngine:
             "recommended_rescue_window_hours": recommended_window,
             "quality_risk_flags": risk_flags,
             "storage_validation_notes": storage_note,
+            "training_mode": training_mode,
+            "observed_samples_count": self.observed_samples_count,
         }
 
 

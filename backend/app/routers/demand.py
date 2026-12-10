@@ -12,6 +12,7 @@ from app.auth import get_current_user, require_roles
 from app.database import db_manager, get_db
 from app.ml.demand_forecaster import demand_forecaster
 from app.models.schemas import FoodCategory, UserRole
+from app.services.event_service import event_service
 
 router = APIRouter(prefix="/api/demand", tags=["Predictive Demand Intelligence"])
 
@@ -106,6 +107,17 @@ async def update_org_demand_signal(
     )
     history = await db["demand_history"].find({}).to_list(length=500)
     demand_forecaster.retrain_with_history(history)
+    await event_service.publish(
+        event_type="demand.updated",
+        entity_id=current_user["id"],
+        summary=f"{current_user.get('organization_name', 'Organization')} updated demand signal for {payload.category.value}.",
+        payload={"category": payload.category.value, "daily_capacity_kg": payload.daily_capacity_kg},
+        actor_id=current_user["id"],
+        actor_role=current_user["role"],
+        target_roles=["business", "admin"],
+        db=db,
+        persist=False,
+    )
     await db_manager.maybe_persist()
 
     updated_org = await db["users"].find_one({"id": current_user["id"]})

@@ -14,6 +14,7 @@ from app.services.funding_service import funding_service
 from app.services.gemini_service import gemini_service
 from app.services.logistics_service import logistics_service
 from app.services.matching_engine import matching_engine
+from app.services.notification_service import notification_service
 
 
 class CoordinationState(TypedDict, total=False):
@@ -218,6 +219,8 @@ async def _node_persist_and_human_gate(state: CoordinationState) -> Coordination
             "servings_estimate": int(round(float(prop["allocated_kg"]) * 2.5)),
             "distance_km": prop["distance_km"],
             "match_score": prop["match_score"],
+            "scoring_method": prop.get("scoring_method", "deterministic_multi_factor"),
+            "score_breakdown": prop.get("score_breakdown"),
             "urgency_score": prop["urgency_score"],
             "is_fallback_match": prop["is_fallback_match"],
             "fallback_tier": prop.get("fallback_tier") or "primary",
@@ -241,6 +244,16 @@ async def _node_persist_and_human_gate(state: CoordinationState) -> Coordination
         await db["allocations"].insert_one(dict(alloc_doc))
         created_allocations.append(alloc_doc)
         created_alloc_ids.append(alloc_id)
+        await notification_service.create(
+            user_id=org_id,
+            notif_type="match_proposed",
+            title="New surplus match available",
+            message=f"{donor['organization_name']} matched {prop['allocated_kg']} kg of '{lot['title']}' ({prop['distance_km']} km away).",
+            link_path="/dashboard/organization",
+            entity_id=alloc_id,
+            db=db,
+            persist=False,
+        )
 
         # Create funding campaign record for sponsor/shared visibility
         total_req = float(fp.get("total_required_usd", 0.0))
@@ -341,6 +354,16 @@ async def _node_persist_and_human_gate(state: CoordinationState) -> Coordination
         }
         await db["approval_requests"].insert_one(dict(safety_gate))
         pending_approvals.append(safety_gate)
+        await notification_service.notify_role(
+            role="admin",
+            notif_type="approval_required",
+            title="Food safety review required",
+            message=f"Lot '{lot['title']}' ({analysis['hours_until_expiry']}h remaining) requires compliance sign-off.",
+            link_path="/dashboard/admin",
+            entity_id=safety_gate_id,
+            db=db,
+            persist=False,
+        )
 
     # Update inventory lot status
     if created_alloc_ids:

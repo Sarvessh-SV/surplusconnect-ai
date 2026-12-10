@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect } from "react";
+import React, { useEffect, useRef } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { MapContainer, Marker, TileLayer, useMap, useMapEvents } from "react-leaflet";
@@ -11,14 +11,17 @@ interface LeafletLocationPickerCanvasProps {
   lat: number | null;
   lng: number | null;
   onCoordinateChange: (lat: number, lng: number) => void;
+  heightClass?: string;
 }
+
+const INDIA_CENTER: [number, number] = [20.5937, 78.9629];
 
 const PIN_ICON = L.divIcon({
   className: "sc-div-marker",
-  iconSize: [36, 36],
-  iconAnchor: [18, 34],
-  html: `<div style="width:36px;height:36px;border-radius:9999px;background:#0f3d2e;border:2.5px solid #ffffff;box-shadow:0 6px 14px rgba(9,41,31,0.3);display:flex;align-items:center;justify-content:center;">${renderToStaticMarkup(
-    <MapPin size={18} color="#d1fae5" strokeWidth={2.2} />
+  iconSize: [38, 38],
+  iconAnchor: [19, 36],
+  html: `<div style="width:38px;height:38px;border-radius:9999px;background:#172F28;border:2.5px solid #ffffff;box-shadow:0 6px 16px rgba(23,47,40,0.34);display:flex;align-items:center;justify-content:center;">${renderToStaticMarkup(
+    <MapPin size={19} color="#B6DC76" strokeWidth={2.3} />
   )}</div>`,
 });
 
@@ -26,7 +29,13 @@ function MapInteractionBridge({
   lat,
   lng,
   onCoordinateChange,
-}: LeafletLocationPickerCanvasProps) {
+  containerRef,
+}: {
+  lat: number | null;
+  lng: number | null;
+  onCoordinateChange: (lat: number, lng: number) => void;
+  containerRef: React.RefObject<HTMLDivElement | null>;
+}) {
   const map = useMap();
 
   useMapEvents({
@@ -37,6 +46,23 @@ function MapInteractionBridge({
       );
     },
   });
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      map.invalidateSize({ animate: false });
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [map, containerRef]);
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      map.invalidateSize({ animate: false });
+    }, 120);
+    return () => clearTimeout(t);
+  }, [map]);
 
   useEffect(() => {
     if (lat !== null && lng !== null && Number.isFinite(lat) && Number.isFinite(lng)) {
@@ -51,7 +77,9 @@ export default function LeafletLocationPickerCanvas({
   lat,
   lng,
   onCoordinateChange,
+  heightClass = "h-64",
 }: LeafletLocationPickerCanvasProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const hasCoords =
     lat !== null &&
     lng !== null &&
@@ -61,13 +89,16 @@ export default function LeafletLocationPickerCanvas({
 
   const initialCenter: [number, number] = hasCoords
     ? [lat as number, lng as number]
-    : [39.5, -98.35];
+    : INDIA_CENTER;
 
   return (
-    <div className="h-64 w-full overflow-hidden rounded-xl border border-border-subtle">
+    <div
+      ref={containerRef}
+      className={`${heightClass} w-full overflow-hidden rounded-2xl border border-[#DFDAC8] shadow-2xs`}
+    >
       <MapContainer
         center={initialCenter}
-        zoom={hasCoords ? 14 : 4}
+        zoom={hasCoords ? 14 : 5}
         scrollWheelZoom={true}
         className="h-full w-full"
       >
@@ -79,6 +110,7 @@ export default function LeafletLocationPickerCanvas({
           lat={hasCoords ? lat : null}
           lng={hasCoords ? lng : null}
           onCoordinateChange={onCoordinateChange}
+          containerRef={containerRef}
         />
         {hasCoords ? (
           <Marker
@@ -100,4 +132,3 @@ export default function LeafletLocationPickerCanvas({
     </div>
   );
 }
-

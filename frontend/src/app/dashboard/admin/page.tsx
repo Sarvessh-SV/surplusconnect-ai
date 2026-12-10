@@ -26,6 +26,7 @@ import {
 } from "@/components/maps/LogisticsMap";
 import { ModalDialog } from "@/components/ui/ModalDialog";
 import { SearchFilterBar } from "@/components/ui/SearchFilterBar";
+import { AdminIntelligenceWorkspace } from "@/components/intelligence/AdminIntelligenceWorkspace";
 import { useToast } from "@/components/ui/ToastProvider";
 import {
   Badge,
@@ -36,6 +37,7 @@ import {
   StatusIndicator,
 } from "@/components/ui/primitives";
 import { api } from "@/lib/api";
+import { useAuth } from "@/lib/auth-context";
 import type {
   ApprovalRequest,
   DeliveryRecord,
@@ -46,9 +48,10 @@ import type {
   UserPublic,
 } from "@/lib/types";
 
-type AdminTab = "approvals" | "network" | "payouts" | "partners" | "hubs";
+type AdminTab = "approvals" | "network" | "payouts" | "partners" | "hubs" | "intelligence";
 
 export default function AdminGovernancePage() {
+  const { user, loading: authLoading } = useAuth();
   const { notify } = useToast();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -93,13 +96,14 @@ export default function AdminGovernancePage() {
   const [hubName, setHubName] = useState("");
   const [hubAddress, setHubAddress] = useState("");
   const [hubCity, setHubCity] = useState("");
-  const [hubLat, setHubLat] = useState("37.7749");
-  const [hubLng, setHubLng] = useState("-122.4194");
+  const [hubLat, setHubLat] = useState("");
+  const [hubLng, setHubLng] = useState("");
   const [hubCapacity, setHubCapacity] = useState("1500");
   const [hubStorageTypes, setHubStorageTypes] = useState<StorageType[]>(["refrigerated"]);
   const [hubFormBusy, setHubFormBusy] = useState(false);
 
   const loadData = useCallback(async () => {
+    if (!user) return;
     setLoading(true);
     setError(null);
     try {
@@ -118,10 +122,17 @@ export default function AdminGovernancePage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [user]);
 
   useEffect(() => {
-    loadData();
+    if (authLoading || !user) return;
+    void loadData();
+  }, [authLoading, user, loadData]);
+
+  useEffect(() => {
+    const handler = () => void loadData();
+    window.addEventListener("sc:domain-event", handler);
+    return () => window.removeEventListener("sc:domain-event", handler);
   }, [loadData]);
 
   const handleResolveGate = async (gate: ApprovalRequest, decision: "approve" | "reject") => {
@@ -173,6 +184,30 @@ export default function AdminGovernancePage() {
         tone: "error",
         title: "Verification failed",
         message: err instanceof Error ? err.message : "Unable to update partner verification.",
+      });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleToggleSuspend = async (u: UserPublic) => {
+    setActionBusy(u.id);
+    try {
+      await api.suspendUser(u.id, {
+        suspended: !u.suspended,
+        reason: !u.suspended ? "Suspended by administrator review" : "Reactivated by administrator",
+      });
+      notify({
+        tone: !u.suspended ? "warning" : "success",
+        title: !u.suspended ? "Account suspended" : "Account reactivated",
+        message: `${u.organization_name} account access updated.`,
+      });
+      await loadData();
+    } catch (err) {
+      notify({
+        tone: "error",
+        title: "Suspension update failed",
+        message: err instanceof Error ? err.message : "Unable to update account status.",
       });
     } finally {
       setActionBusy(null);
@@ -253,13 +288,29 @@ export default function AdminGovernancePage() {
       });
       return;
     }
+    const parsedLat = Number(hubLat);
+    const parsedLng = Number(hubLng);
+    if (
+      !hubLat.trim() ||
+      !hubLng.trim() ||
+      !Number.isFinite(parsedLat) ||
+      !Number.isFinite(parsedLng) ||
+      (Math.abs(parsedLat) < 0.0001 && Math.abs(parsedLng) < 0.0001)
+    ) {
+      notify({
+        tone: "warning",
+        title: "Valid coordinates required",
+        message: "Enter valid latitude and longitude coordinates for the storage hub.",
+      });
+      return;
+    }
     setHubFormBusy(true);
     try {
       await api.createStorageHub({
         name: hubName.trim(),
         location: {
-          lat: Number(hubLat) || 37.7749,
-          lng: Number(hubLng) || -122.4194,
+          lat: parsedLat,
+          lng: parsedLng,
           address: hubAddress.trim(),
           city: hubCity.trim(),
         },
@@ -419,6 +470,7 @@ export default function AdminGovernancePage() {
 
   const tabs: Array<{ id: AdminTab; label: string; count?: number }> = [
     { id: "approvals", label: "Safety & Approvals", count: pendingApprovals.length },
+    { id: "intelligence", label: "AI Governance & Incidents" },
     { id: "network", label: "Donation Network", count: adminMapMarkers.length },
     { id: "payouts", label: "Delivery Payouts", count: overview?.deliveries.length || 0 },
     { id: "partners", label: "Partner Registry", count: overview?.users.length || 0 },
@@ -675,7 +727,7 @@ export default function AdminGovernancePage() {
                         { label: "All Roles", value: "all" },
                         { label: "Business Donors", value: "business" },
                         { label: "Recipient Organizations", value: "organization" },
-                        { label: "Delivery Partners", value: "delivery" },
+                        { label: "Delivery Partners", value: "delivery_partner" },
                         { label: "Sponsors", value: "sponsor" },
                         { label: "Administrators", value: "admin" },
                       ],
@@ -696,33 +748,52 @@ export default function AdminGovernancePage() {
                         <div className="min-w-0 space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="sc-card-title truncate">{u.organization_name}</span>
-                            <Badge variant="neutral" className="capitalize">
-                              {u.role}
+                            <Badge variant="neutral" className="capitalize whitespace-nowrap">
+                              {u.role.replace("_", " ")}
                             </Badge>
                           </div>
                           <div className="text-xs text-ink-muted truncate">
                             {u.full_name} · {u.email}
                           </div>
-                          <div className="pt-1">
+                          <div className="pt-1 flex flex-wrap items-center gap-2">
                             <StatusIndicator
                               label={u.verified ? "Verified Partner" : "Pending Verification"}
                               tone={u.verified ? "success" : "warning"}
                             />
+                            {u.suspended ? (
+                              <StatusIndicator label="Suspended" tone="danger" />
+                            ) : null}
                           </div>
                         </div>
-                        <Button
-                          size="sm"
-                          variant={u.verified ? "outline" : "secondary"}
-                          disabled={actionBusy === u.id}
-                          onClick={() => handleToggleVerify(u)}
-                        >
-                          {u.verified ? "Pause" : "Verify"}
-                        </Button>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            size="sm"
+                            variant={u.verified ? "outline" : "secondary"}
+                            disabled={actionBusy === u.id}
+                            onClick={() => handleToggleVerify(u)}
+                          >
+                            {u.verified ? "Pause" : "Verify"}
+                          </Button>
+                          {u.id !== user?.id ? (
+                            <Button
+                              size="sm"
+                              variant={u.suspended ? "secondary" : "outline"}
+                              disabled={actionBusy === u.id}
+                              onClick={() => void handleToggleSuspend(u)}
+                            >
+                              {u.suspended ? "Reactivate" : "Suspend"}
+                            </Button>
+                          ) : null}
+                        </div>
                       </Card>
                     ))}
                   </div>
                 )}
               </section>
+            ) : null}
+
+            {activeTab === "intelligence" ? (
+              <AdminIntelligenceWorkspace onRefreshParent={loadData} />
             ) : null}
 
             {/* Tab 4: Storage Hubs & Recent Activity */}
@@ -1001,7 +1072,7 @@ export default function AdminGovernancePage() {
                 Supported Storage Environments
               </span>
               <div className="flex flex-wrap gap-2">
-                {(["ambient", "refrigerated", "frozen", "dry"] as StorageType[]).map((st) => {
+                {(["ambient", "refrigerated", "frozen", "dry_bulk"] as StorageType[]).map((st) => {
                   const selected = hubStorageTypes.includes(st);
                   return (
                     <button

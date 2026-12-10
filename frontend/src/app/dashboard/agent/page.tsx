@@ -48,7 +48,7 @@ const SUGGESTED_QUESTIONS = [
 ];
 
 export default function AgentAssistantPage() {
-  const { user } = useAuth();
+  const { user, loading: authLoading } = useAuth();
   const { notify } = useToast();
   const [runs, setRuns] = useState<AgentRun[]>([]);
   const [lots, setLots] = useState<InventoryLot[]>([]);
@@ -72,6 +72,7 @@ export default function AgentAssistantPage() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const loadData = useCallback(async () => {
+    if (!user) return;
     setLoading(true);
     setErrorMsg(null);
     try {
@@ -103,11 +104,12 @@ export default function AgentAssistantPage() {
     } finally {
       setLoading(false);
     }
-  }, [selectedLotId]);
+  }, [selectedLotId, user]);
 
   useEffect(() => {
+    if (authLoading || !user) return;
     void loadData();
-  }, [loadData]);
+  }, [authLoading, user, loadData]);
 
   const submitQuestion = async (promptText: string) => {
     const clean = promptText.trim();
@@ -116,10 +118,15 @@ export default function AgentAssistantPage() {
     setAsking(true);
     try {
       const res = await api.chatAgent(clean);
+      const replyText = res.response_text || res.answer || "Coordination summary generated.";
+      const normalizedTools = (res.tool_calls || []).map((tc) => ({
+        name: tc.tool || tc.name || "platform_tool",
+        args: tc.arguments || tc.args || {},
+      }));
       setChatReply({
         question: clean,
-        answer: res.answer,
-        tool_calls: res.tool_calls || [],
+        answer: replyText,
+        tool_calls: normalizedTools,
       });
       await loadData();
     } catch (err) {
@@ -633,6 +640,15 @@ export default function AgentAssistantPage() {
                   <div>
                     Fallback search: {detailAlloc.is_fallback_match ? "Yes" : "Primary radius"}
                   </div>
+                  {detailAlloc.score_breakdown ? (
+                    <div className="pt-1 border-t border-border-subtle/60">
+                      Scoring breakdown (rule-based weighted model): Proximity{" "}
+                      {detailAlloc.score_breakdown.proximity_score} • Urgency{" "}
+                      {detailAlloc.score_breakdown.urgency_score} • Demand Fit{" "}
+                      {detailAlloc.score_breakdown.demand_fit_score} • Capacity{" "}
+                      {detailAlloc.score_breakdown.capacity_fit_score}
+                    </div>
+                  ) : null}
                 </div>
               </details>
             </div>

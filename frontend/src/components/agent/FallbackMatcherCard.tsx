@@ -100,7 +100,7 @@ export function FallbackMatcherCard({
               );
             })}
           </div>
-          <div className="grid gap-2 pt-1 sm:grid-cols-2">
+          <div className="grid gap-2.5 pt-1 sm:grid-cols-2">
             {allocations.map((alloc, idx) => {
               const isConfirmed =
                 alloc.status === "accepted" ||
@@ -110,27 +110,43 @@ export function FallbackMatcherCard({
               return (
                 <div
                   key={alloc.id}
-                  className="flex items-center justify-between gap-2 rounded-xl border border-border-subtle bg-white px-3 py-2 text-xs"
+                  className="rounded-xl border border-border-subtle bg-white p-3 text-xs space-y-1.5"
                 >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span
-                      className={`h-2.5 w-2.5 rounded-full shrink-0 ${
-                        SPLIT_COLORS[idx % SPLIT_COLORS.length]
-                      }`}
-                    />
-                    <div className="min-w-0">
-                      <div className="font-semibold text-forest truncate">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`h-2.5 w-2.5 rounded-full shrink-0 ${
+                          SPLIT_COLORS[idx % SPLIT_COLORS.length]
+                        }`}
+                      />
+                      <span className="font-semibold text-forest truncate">
                         {alloc.organization_name}
-                      </div>
-                      <div className="text-[11px] text-ink-muted">
-                        {alloc.allocated_kg} kg • {alloc.distance_km} km
-                      </div>
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {alloc.match_score ? (
+                        <span className="rounded-full bg-[#EAF4D9] px-2 py-0.5 text-[10px] font-bold text-[#344B3C]">
+                          Score {alloc.match_score}/100
+                        </span>
+                      ) : null}
+                      <StatusIndicator
+                        label={isConfirmed ? "Confirmed" : alloc.status.replace(/_/g, " ")}
+                        tone={isConfirmed ? "success" : "warning"}
+                      />
                     </div>
                   </div>
-                  <StatusIndicator
-                    label={isConfirmed ? "Confirmed" : "Suggested"}
-                    tone={isConfirmed ? "success" : "warning"}
-                  />
+                  <div className="text-[11px] text-ink-muted flex flex-wrap gap-x-3 gap-y-0.5">
+                    <span>Allocated: <strong className="text-[#202923]">{alloc.allocated_kg} kg</strong></span>
+                    <span>Distance: <strong className="text-[#202923]">{alloc.distance_km} km</strong></span>
+                    {alloc.organization_type ? (
+                      <span className="capitalize">Type: {alloc.organization_type.replace(/_/g, " ")}</span>
+                    ) : null}
+                  </div>
+                  {alloc.match_rationale ? (
+                    <p className="text-[11px] text-[#68756D] leading-snug border-t border-[#DFE6DC]/60 pt-1">
+                      {alloc.match_rationale}
+                    </p>
+                  ) : null}
                 </div>
               );
             })}

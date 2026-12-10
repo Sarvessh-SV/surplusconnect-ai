@@ -28,6 +28,7 @@ class DemandIntelligenceEngine:
 
     def __init__(self) -> None:
         self._model: Pipeline | None = None
+        self.observed_samples_count: int = 0
         self._train_initial_model()
 
     def _encode_rows(self, rows: List[Dict[str, Any]]) -> np.ndarray:
@@ -181,6 +182,7 @@ class DemandIntelligenceEngine:
         X_all = np.vstack([self._encode_rows(synth_rows), X_obs, X_obs])
         y_all = np.concatenate([np.array(synth_y), y_obs, y_obs])
         self._model.fit(X_all, y_all)
+        self.observed_samples_count = len(history_docs)
 
     def predict_organization_demand(
         self,
@@ -244,6 +246,13 @@ class DemandIntelligenceEngine:
             "remaining_capacity_kg": remaining_capacity,
             "predicted_daily_need_kg": today_need,
             "urgency_score": round(urgency_score, 1),
+            "model_name": (
+                f"scikit_learn_GBR_hybrid ({self.observed_samples_count} observed records)"
+                if self.observed_samples_count >= 10
+                else "scikit_learn_GBR (synthetic baseline prior)"
+            ),
+            "training_mode": "hybrid_observed" if self.observed_samples_count >= 10 else "synthetic_baseline_prior",
+            "observed_samples_count": self.observed_samples_count,
             "forecast_7d": forecast_7d,
         }
 

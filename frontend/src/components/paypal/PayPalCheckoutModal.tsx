@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -45,6 +45,16 @@ export function PayPalCheckoutModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [capturedMsg, setCapturedMsg] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (open) {
+      setAmount("");
+      setOrderId("");
+      setApprovalUrl(null);
+      setErrorMsg(null);
+      setCapturedMsg(null);
+    }
+  }, [open, campaign?.id]);
+
   if (!campaign) return null;
 
   const effectiveAmount = amount ? Number(amount) : remaining;
@@ -53,6 +63,14 @@ export function PayPalCheckoutModal({
     e.preventDefault();
     setErrorMsg(null);
     setCapturedMsg(null);
+    if (!Number.isFinite(effectiveAmount) || effectiveAmount <= 0.5) {
+      setErrorMsg("Minimum PayPal contribution is $0.51 USD.");
+      return;
+    }
+    if (remaining > 0 && effectiveAmount > remaining + 0.01) {
+      setErrorMsg(`Amount cannot exceed the remaining $${remaining.toFixed(2)} USD.`);
+      return;
+    }
     setBusy(true);
     try {
       const origin =
@@ -97,6 +115,27 @@ export function PayPalCheckoutModal({
         setErrorMsg(err.message);
       } else {
         setErrorMsg("Unable to complete payment confirmation.");
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancelOrder = async () => {
+    if (!orderId) return;
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      await api.cancelPayPalOrder(orderId);
+      setOrderId("");
+      setApprovalUrl(null);
+      setCapturedMsg("PayPal order cancelled before capture.");
+      onSuccess();
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setErrorMsg(err.message);
+      } else {
+        setErrorMsg("Unable to cancel PayPal order.");
       }
     } finally {
       setBusy(false);
@@ -210,6 +249,9 @@ export function PayPalCheckoutModal({
               <span className="font-semibold text-forest">Payment Ready</span>
               <StatusIndicator label="Pending Approval" tone="warning" />
             </div>
+            <div className="rounded-lg bg-canvas px-3 py-1.5 text-[11px] font-mono text-forest break-all border border-border-subtle">
+              Order ID: {orderId}
+            </div>
             <p className="text-xs text-ink-muted leading-relaxed">
               Approve the contribution in the PayPal window, then confirm payment below to update the campaign.
             </p>
@@ -231,6 +273,13 @@ export function PayPalCheckoutModal({
                 onClick={handleCaptureOrder}
               >
                 {busy ? "Confirming..." : "Confirm Payment"}
+              </Button>
+              <Button
+                variant="outline"
+                disabled={busy}
+                onClick={handleCancelOrder}
+              >
+                Cancel Order
               </Button>
             </div>
           </div>

@@ -160,6 +160,7 @@ class PayPalSandboxService:
             "capture_status": capture.get("status"),
             "amount_usd": capture_amount,
             "currency": ((capture.get("amount") or {}).get("currency_code")) or "USD",
+            "campaign_reference": purchase_unit.get("custom_id") or purchase_unit.get("reference_id"),
             "payer_email": payer.get("email_address"),
             "payer_id": payer.get("payer_id"),
             "raw_status": data.get("status"),
@@ -247,6 +248,54 @@ class PayPalSandboxService:
             "time_created": batch_header.get("time_created"),
             "items": data.get("items", []),
         }
+
+    async def verify_webhook_signature(
+        self,
+        headers: Dict[str, str],
+        webhook_event: Dict[str, Any],
+        transport: Any = None,
+    ) -> bool:
+        """Verifies PayPal webhook authenticity via PayPal's Verify Webhook Signature REST endpoint."""
+        settings = get_settings()
+        if not settings.PAYPAL_WEBHOOK_ID.strip():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="PAYPAL_WEBHOOK_ID is not configured on this server.",
+            )
+
+        required_headers = [
+            "paypal-auth-algo",
+            "paypal-cert-url",
+            "paypal-transmission-id",
+            "paypal-transmission-sig",
+            "paypal-transmission-time",
+        ]
+        norm_headers = {k.lower(): v for k, v in headers.items()}
+        if any(not norm_headers.get(h) for h in required_headers):
+            return False
+
+        token = await self.get_access_token(transport=transport)
+        url = f"{settings.PAYPAL_BASE_URL.rstrip('/')}/v1/notifications/verify-webhook-signature"
+        payload = {
+            "auth_algo": norm_headers["paypal-auth-algo"],
+            "cert_url": norm_headers["paypal-cert-url"],
+            "transmission_id": norm_headers["paypal-transmission-id"],
+            "transmission_sig": norm_headers["paypal-transmission-sig"],
+            "transmission_time": norm_headers["paypal-transmission-time"],
+            "webhook_id": settings.PAYPAL_WEBHOOK_ID.strip(),
+            "webhook_event": webhook_event,
+        }
+
+        async with httpx.AsyncClient(timeout=15.0, transport=transport) as client:
+            resp = await client.post(
+                url,
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                json=payload,
+            )
+        if resp.status_code != 200:
+            return False
+        data = resp.json()
+        return data.get("verification_status") == "SUCCESS"
 
 
 paypal_service = PayPalSandboxService()

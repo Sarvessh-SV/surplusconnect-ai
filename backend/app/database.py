@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime, timezone
@@ -18,16 +19,30 @@ logger = logging.getLogger(__name__)
 COLLECTIONS = [
     "users",
     "inventory_lots",
+    "surplus_requests",
     "allocations",
+    "allocation_outcomes",
     "demand_history",
     "demand_forecasts",
     "deliveries",
     "funding_campaigns",
     "transactions",
+    "notifications",
+    "password_resets",
     "agent_runs",
     "approval_requests",
     "audit_logs",
     "storage_hubs",
+    "surplus_predictions",
+    "organization_demand_profiles",
+    "emergency_requests",
+    "organization_stock",
+    "custody_events",
+    "food_safety_records",
+    "delivery_incidents",
+    "anomaly_cases",
+    "recurring_sponsorships",
+    "domain_events",
 ]
 
 LOCAL_STORE_PATH = BACKEND_DIR / "data" / "local_store.json"
@@ -51,6 +66,19 @@ class DatabaseManager:
         self.db: Any = None
         self.db_mode: str = "uninitialized"
         self.last_error: Optional[str] = None
+        self.indexes_ready: bool = False
+        self._lot_locks: Dict[str, asyncio.Lock] = {}
+        self._campaign_locks: Dict[str, asyncio.Lock] = {}
+
+    def get_lot_lock(self, lot_id: str) -> asyncio.Lock:
+        if lot_id not in self._lot_locks:
+            self._lot_locks[lot_id] = asyncio.Lock()
+        return self._lot_locks[lot_id]
+
+    def get_campaign_lock(self, campaign_id: str) -> asyncio.Lock:
+        if campaign_id not in self._campaign_locks:
+            self._campaign_locks[campaign_id] = asyncio.Lock()
+        return self._campaign_locks[campaign_id]
 
     async def connect(self, force_mock: bool = False) -> None:
         settings = get_settings()
@@ -70,8 +98,12 @@ class DatabaseManager:
                 logger.info("Connected to MongoDB Atlas database '%s'.", settings.MONGODB_DB_NAME)
                 return
             except Exception as exc:
+                if settings.REQUIRE_MONGODB_IN_PROD and settings.APP_ENV.lower() == "production":
+                    raise RuntimeError(f"MongoDB Atlas connection failed while REQUIRE_MONGODB_IN_PROD=true: {exc}") from exc
                 self.last_error = f"MongoDB Atlas connection failed ({exc}); falling back to local disk store."
                 logger.warning(self.last_error)
+        elif settings.REQUIRE_MONGODB_IN_PROD and settings.APP_ENV.lower() == "production" and not force_mock:
+            raise RuntimeError("MONGODB_URI is required when APP_ENV=production and REQUIRE_MONGODB_IN_PROD=true.")
 
         # Fallback: mongomock-motor with atomic JSON disk persistence for local development/testing
         self.client = AsyncMongoMockClient()
@@ -94,17 +126,46 @@ class DatabaseManager:
         try:
             await self.db["users"].create_index("email", unique=True)
             await self.db["users"].create_index("role")
+            await self.db["users"].create_index("verified")
             await self.db["inventory_lots"].create_index("business_id")
             await self.db["inventory_lots"].create_index("status")
+            await self.db["inventory_lots"].create_index("expires_at")
+            await self.db["surplus_requests"].create_index("inventory_id")
+            await self.db["surplus_requests"].create_index("organization_id")
+            await self.db["surplus_requests"].create_index("business_id")
+            await self.db["surplus_requests"].create_index("status")
             await self.db["allocations"].create_index("inventory_id")
             await self.db["allocations"].create_index("organization_id")
+            await self.db["allocations"].create_index("business_id")
             await self.db["deliveries"].create_index("allocation_id")
             await self.db["deliveries"].create_index("partner_id")
             await self.db["funding_campaigns"].create_index("allocation_id")
             await self.db["transactions"].create_index("campaign_id")
+            await self.db["transactions"].create_index("paypal_order_id")
+            await self.db["notifications"].create_index("user_id")
+            await self.db["notifications"].create_index("read")
+            await self.db["notifications"].create_index("created_at")
+            await self.db["password_resets"].create_index("token")
             await self.db["approval_requests"].create_index("status")
             await self.db["audit_logs"].create_index("created_at")
+            await self.db["surplus_predictions"].create_index("business_id")
+            await self.db["organization_demand_profiles"].create_index("organization_id", unique=True)
+            await self.db["emergency_requests"].create_index("organization_id")
+            await self.db["emergency_requests"].create_index("status")
+            await self.db["organization_stock"].create_index("organization_id")
+            await self.db["organization_stock"].create_index("allocation_id", unique=True)
+            await self.db["custody_events"].create_index("delivery_id")
+            await self.db["custody_events"].create_index("lot_id")
+            await self.db["food_safety_records"].create_index("lot_id")
+            await self.db["food_safety_records"].create_index("delivery_id")
+            await self.db["delivery_incidents"].create_index("delivery_id")
+            await self.db["anomaly_cases"].create_index("status")
+            await self.db["recurring_sponsorships"].create_index("sponsor_id")
+            await self.db["domain_events"].create_index("event_key", unique=True)
+            await self.db["domain_events"].create_index("created_at")
+            self.indexes_ready = True
         except Exception as exc:
+            self.indexes_ready = False
             logger.debug("Index creation note: %s", exc)
 
     async def load_local_snapshot(self, path: Optional[Path] = None) -> None:

@@ -28,6 +28,19 @@ class CoordinationRecommendation(BaseModel):
     recommended_next_action: str = Field(description="Next concrete workflow step.")
 
 
+class SurplusScanSuggestion(BaseModel):
+    title: str = Field(description="Concise product title inferred from photo.")
+    category: str = Field(description="One of: bakery, produce, dairy, prepared_meals, groceries, frozen_goods, beverages.")
+    suggested_storage: str = Field(description="One of: ambient, dry_bulk, refrigerated, frozen.")
+    estimated_quantity_kg: float = Field(ge=0.5, le=5000.0, description="Rough weight estimate in kg if visible.")
+    condition_notes: str = Field(description="Observed packaging and condition summary.")
+    packaging_damage_detected: bool = Field(default=False, description="True if visible tears, leaks, dents, or unsealed packaging.")
+    visible_irregularities: List[str] = Field(default_factory=list, description="Visual irregularities requiring manual check.")
+    requires_manual_inspection: bool = Field(default=True)
+    safety_attention_points: List[str] = Field(default_factory=list)
+    confidence: float = Field(ge=0.0, le=1.0)
+
+
 class GeminiService:
     """Wrapper over google-genai Interactions API with gemini-3.8-flash and transparent fallback."""
 
@@ -283,6 +296,92 @@ class GeminiService:
             "tool_calls": invoked_tools,
             "ai_provider": "deterministic_engine (GEMINI_API_KEY not configured)",
         }
+
+    async def analyze_surplus_image(
+        self,
+        image_bytes: bytes,
+        mime_type: str,
+        filename: str,
+    ) -> Dict[str, Any]:
+        """Analyzes uploaded food image with Gemini multimodal model when configured; never simulates when unconfigured."""
+        settings = get_settings()
+        client = self._get_client()
+        if client is None:
+            return {
+                "available": False,
+                "blocked_by_external_config": True,
+                "ai_provider": "unconfigured",
+                "safety_disclaimer": "Visual analysis can never confirm microbial food safety, cold-chain history, or expiry. Always verify physical dates and storage.",
+                "reason": (
+                    "Vision model is not configured (GEMINI_API_KEY is missing in backend/.env). "
+                    "Image recognition is never simulated; enter item details manually or configure GEMINI_API_KEY."
+                ),
+            }
+
+        import base64
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        prompt = (
+            "Inspect this surplus food inventory photograph and return a structured classification. "
+            "Never approve unsafe, spoiled, unlabeled, or dubious items automatically; list any uncertainty clearly "
+            "in safety_attention_points so a human operator verifies before publishing. "
+            f"Filename: {filename}"
+        )
+        try:
+            def _call() -> SurplusScanSuggestion:
+                interaction = client.interactions.create(
+                    model=settings.GEMINI_MODEL,
+                    input=[
+                        {"type": "text", "text": prompt},
+                        {"type": "image", "data": b64, "mime_type": mime_type},
+                    ],
+                    response_format={
+                        "type": "text",
+                        "mime_type": "application/json",
+                        "schema": SurplusScanSuggestion.model_json_schema(),
+                    },
+                    generation_config={"thinking_level": "low"},
+                )
+                return SurplusScanSuggestion.model_validate_json(interaction.output_text)
+
+            parsed = await asyncio.to_thread(_call)
+            valid_cats = {"bakery", "produce", "dairy", "prepared_meals", "groceries", "frozen_goods", "beverages"}
+            valid_stor = {"ambient", "dry_bulk", "refrigerated", "frozen"}
+            cat = parsed.category if parsed.category in valid_cats else "groceries"
+            stor = parsed.suggested_storage if parsed.suggested_storage in valid_stor else "refrigerated"
+            return {
+                "available": True,
+                "blocked_by_external_config": False,
+                "ai_provider": settings.GEMINI_MODEL,
+                "requires_manual_verification": True,
+                "never_auto_approve": True,
+                "safety_disclaimer": (
+                    "AI visual inspection assists with categorization and visible packaging checks only. "
+                    "It does not establish food freshness, microbial safety, or expiry compliance."
+                ),
+                "suggestion": {
+                    "title": parsed.title,
+                    "category": cat,
+                    "suggested_storage": stor,
+                    "estimated_quantity_kg": round(float(parsed.estimated_quantity_kg), 1),
+                    "condition_notes": parsed.condition_notes,
+                    "packaging_damage_detected": parsed.packaging_damage_detected,
+                    "visible_irregularities": parsed.visible_irregularities,
+                    "requires_manual_inspection": bool(
+                        parsed.requires_manual_inspection or parsed.packaging_damage_detected or parsed.visible_irregularities
+                    ),
+                    "safety_attention_points": parsed.safety_attention_points
+                    or ["Operator must verify expiry timestamp, packaging seal, and storage temperature before listing."],
+                    "confidence": round(float(parsed.confidence), 2),
+                },
+            }
+        except Exception as exc:
+            logger.warning("Gemini vision scan error: %s", exc)
+            return {
+                "available": False,
+                "blocked_by_external_config": False,
+                "ai_provider": settings.GEMINI_MODEL,
+                "reason": "Vision model call failed or timed out. Verify GEMINI_API_KEY and image format, or enter details manually.",
+            }
 
 
 gemini_service = GeminiService()

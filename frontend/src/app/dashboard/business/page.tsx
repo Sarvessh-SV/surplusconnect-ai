@@ -1,22 +1,23 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useMemo } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { motion, useReducedMotion } from "framer-motion";
 import {
-  AlertTriangle,
+  Activity,
   ArrowRight,
+  Bell,
   Boxes,
-  CheckCircle2,
   Clock,
+  HeartHandshake,
+  MapPin,
   Package,
   Plus,
   Sparkles,
+  Truck,
 } from "lucide-react";
-import { api, ApiError } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
-import type { AgentRun, AllocationRecord, InventoryLot } from "@/lib/types";
-import { AppShell } from "@/components/layout/AppShell";
-import { RoleGuard } from "@/components/layout/RoleGuard";
 import {
   Button,
   Card,
@@ -24,450 +25,361 @@ import {
   EmptyState,
   StatusIndicator,
 } from "@/components/ui/primitives";
-import { KpiCard } from "@/components/ui/KpiCard";
-import { DataTable, type DataColumn } from "@/components/ui/DataTable";
-import { InventoryFormModal } from "@/components/inventory/InventoryFormModal";
-import { getExpirySummary, getLotStatusTone } from "@/components/inventory/InventoryCard";
-import { FallbackMatcherCard } from "@/components/agent/FallbackMatcherCard";
-import { LogisticsMap, type MapMarkerNode, type MapRouteSegment } from "@/components/maps/LogisticsMap";
+import { BusinessControlHeaderAndMetrics } from "@/components/business/BusinessControlHeaderAndMetrics";
+import {
+  BusinessErrorBanner,
+  BusinessPageTransition,
+} from "@/components/business/BusinessPageComponents";
+import { useBusinessWorkspace } from "@/components/business/BusinessWorkspaceContext";
 
-export default function BusinessDashboardPage() {
+export default function BusinessOverviewPage() {
   const { user } = useAuth();
-  const [lots, setLots] = useState<InventoryLot[]>([]);
-  const [allocations, setAllocations] = useState<AllocationRecord[]>([]);
-  const [runs, setRuns] = useState<AgentRun[]>([]);
-  const [addModalOpen, setAddModalOpen] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const router = useRouter();
+  const prefersReduced = useReducedMotion();
+  const {
+    lots,
+    allocations,
+    deliveries,
+    notifications,
+    loading,
+    refreshing,
+    errorMsg,
+    metrics,
+    sidebarCounts,
+    refresh,
+    openAddSurplus,
+  } = useBusinessWorkspace();
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setErrorMsg(null);
-    try {
-      const [invRes, allocRes, runsRes] = await Promise.all([
-        api.listInventory(true),
-        api.listAllocations(),
-        api.listAgentRuns(),
-      ]);
-      setLots(invRes.items);
-      setAllocations(allocRes.items);
-      setRuns(runsRes.items);
-    } catch (err) {
-      setErrorMsg(
-        err instanceof ApiError
-          ? err.message
-          : "Unable to load your business overview."
-      );
-    } finally {
-      setLoading(false);
+  const recentSummary = useMemo(() => {
+    const items: Array<{
+      id: string;
+      title: string;
+      detail: string;
+      time: string;
+      href: string;
+      tone: "success" | "warning" | "info" | "danger";
+      kind: "notification" | "delivery" | "listing";
+    }> = [];
+
+    for (const n of notifications.slice(0, 3)) {
+      items.push({
+        id: `n-${n.id}`,
+        title: n.title,
+        detail: n.message,
+        time: n.created_at,
+        href: "/dashboard/business/activity",
+        tone:
+          n.type?.includes("expiry") || n.type?.includes("failed")
+            ? "warning"
+            : n.type?.includes("delivered") || n.type?.includes("approved")
+            ? "success"
+            : "info",
+        kind: "notification",
+      });
     }
-  }, []);
 
-  useEffect(() => {
-    void loadData();
-  }, [loadData]);
+    for (const d of deliveries.slice(0, 2)) {
+      items.push({
+        id: `d-${d.id}`,
+        title: `${d.inventory_title} — ${d.status.replace(/_/g, " ")}`,
+        detail: `${d.allocated_kg} kg to ${d.organization_name}`,
+        time: d.delivered_at || d.created_at,
+        href: "/dashboard/business/deliveries",
+        tone: d.status === "delivered" ? "success" : "info",
+        kind: "delivery",
+      });
+    }
 
-  const metrics = useMemo(() => {
-    const totalKg = lots.reduce((sum, l) => sum + (l.quantity_kg || 0), 0);
-    const availableLots = lots.filter((l) =>
-      ["listed", "analyzed", "matched", "partially_allocated"].includes(l.status)
+    for (const l of lots.slice(0, 2)) {
+      items.push({
+        id: `l-${l.id}`,
+        title: `Surplus Added: ${l.title}`,
+        detail: `${l.remaining_kg ?? l.quantity_kg} kg remaining • ${l.category.replace(
+          "_",
+          " "
+        )}`,
+        time: l.created_at,
+        href: "/dashboard/business/inventory",
+        tone: "success",
+        kind: "listing",
+      });
+    }
+
+    items.sort(
+      (a, b) => new Date(b.time).getTime() - new Date(a.time).getTime()
     );
-    const availableKg = availableLots.reduce((sum, l) => sum + (l.quantity_kg || 0), 0);
-    const donatedKg = allocations
-      .filter((a) => ["accepted", "confirmed", "in_delivery", "delivered"].includes(a.status))
-      .reduce((sum, a) => sum + (a.allocated_kg || 0), 0);
-    const pendingRequests = allocations.filter((a) =>
-      ["proposed", "awaiting_safety_approval"].includes(a.status)
-    ).length;
-    return {
-      totalKg: Math.round(totalKg * 10) / 10,
-      availableKg: Math.round(availableKg * 10) / 10,
-      availableCount: availableLots.length,
-      donatedKg: Math.round(donatedKg * 10) / 10,
-      pendingRequests,
-    };
-  }, [lots, allocations]);
+    return items.slice(0, 4);
+  }, [notifications, deliveries, lots]);
 
-  const urgentLots = useMemo(
-    () =>
-      lots
-        .filter((l) => {
-          const hrs = (new Date(l.expires_at).getTime() - Date.now()) / 3600000;
-          return hrs > 0 && hrs <= 24 && l.status !== "completed";
-        })
-        .sort(
-          (a, b) =>
-            new Date(a.expires_at).getTime() - new Date(b.expires_at).getTime()
-        )
-        .slice(0, 4),
-    [lots]
-  );
-
-  const featuredLot = lots[0] || null;
-  const featuredAllocations = useMemo(
-    () =>
-      featuredLot
-        ? allocations.filter((a) => a.inventory_id === featuredLot.id)
-        : [],
-    [allocations, featuredLot]
-  );
-  const featuredRun = useMemo(
-    () =>
-      featuredLot
-        ? runs.find((r) => r.inventory_id === featuredLot.id) || null
-        : null,
-    [runs, featuredLot]
-  );
-
-  const mapMarkers: MapMarkerNode[] = useMemo(() => {
-    const list: MapMarkerNode[] = [];
-    if (featuredLot) {
-      const lotConfirmed = featuredAllocations.some((a) =>
-        ["accepted", "confirmed", "in_delivery", "delivered"].includes(a.status)
-      );
-      const lotPending = featuredAllocations.length > 0;
-      list.push({
-        id: featuredLot.id,
-        label: featuredLot.business_name,
-        sublabel: `${featuredLot.quantity_kg} kg available`,
-        quantityLabel: `${featuredLot.quantity_kg} kg`,
-        matchStatus: lotConfirmed ? "matched" : lotPending ? "pending" : "unmatched",
-        kind: "donor",
-        location: featuredLot.pickup_location,
-      });
-    } else if (user) {
-      list.push({
-        id: user.id,
-        label: user.organization_name,
-        sublabel: "Your location",
-        quantityLabel: "Active donor",
-        matchStatus: "unmatched",
-        kind: "donor",
-        location: user.location,
-      });
-    }
-    for (const alloc of featuredAllocations) {
-      const confirmed = ["accepted", "confirmed", "in_delivery", "delivered"].includes(
-        alloc.status
-      );
-      list.push({
-        id: alloc.id,
-        label: alloc.organization_name,
-        sublabel: `${alloc.allocated_kg} kg • ${alloc.distance_km} km`,
-        quantityLabel: `${alloc.allocated_kg} kg`,
-        distanceKm: alloc.distance_km,
-        matchStatus: confirmed ? "matched" : "pending",
-        kind: alloc.is_fallback_match ? "fallback_org" : "organization",
-        location: alloc.dropoff_location,
-      });
-    }
-    return list;
-  }, [featuredLot, featuredAllocations, user]);
-
-  const mapRoutes: MapRouteSegment[] = useMemo(
-    () =>
-      featuredAllocations.map((alloc) => {
-        const confirmed = ["accepted", "confirmed", "in_delivery", "delivered"].includes(
-          alloc.status
-        );
-        return {
-          id: alloc.id,
-          label: `${alloc.business_name} → ${alloc.organization_name}`,
-          donorId: featuredLot?.id,
-          recipientId: alloc.id,
-          routeType: confirmed ? "confirmed" : "suggested",
-          distanceKm: alloc.route?.distance_km ?? alloc.distance_km,
-          durationMinutes: alloc.route?.duration_minutes ?? null,
-          routeSource: alloc.route?.route_source ?? null,
-          encodedPolyline: alloc.route?.encoded_polyline,
-          points:
-            alloc.route?.polyline_points && alloc.route.polyline_points.length >= 2
-              ? alloc.route.polyline_points
-              : [
-                  { lat: alloc.pickup_location.lat, lng: alloc.pickup_location.lng },
-                  { lat: alloc.dropoff_location.lat, lng: alloc.dropoff_location.lng },
-                ],
-          isFallback: alloc.is_fallback_match,
-        };
-      }),
-    [featuredAllocations, featuredLot?.id]
-  );
-
-  const donationColumns: DataColumn<AllocationRecord>[] = [
+  const quickActions = [
     {
-      key: "item",
-      header: "Surplus Item",
-      render: (a) => (
-        <div>
-          <div className="font-semibold text-forest">{a.inventory_title}</div>
-          <div className="text-xs text-ink-muted">{a.organization_name}</div>
-        </div>
-      ),
+      title: "Add Surplus Food",
+      subtitle: "Upload food photos & match charities automatically",
+      image: "/media/fresh-vegetables.jpg",
+      icon: Plus,
+      badge: `${metrics.activeDonationsCount} active`,
+      onClick: () => openAddSurplus(),
     },
     {
-      key: "qty",
-      header: "Quantity",
-      render: (a) => (
-        <span className="font-semibold text-forest">{a.allocated_kg} kg</span>
-      ),
+      title: "Find Recipients",
+      subtitle: "Search Indian PIN codes & view nearby verified kitchens",
+      image: "/media/community-meals.jpg",
+      icon: MapPin,
+      badge: "Map search",
+      href: "/dashboard/business/recipients",
     },
     {
-      key: "distance",
-      header: "Distance",
-      render: (a) => <span className="text-ink-muted">{a.distance_km} km</span>,
+      title: "Recipient Requests",
+      subtitle: "Review and approve incoming food requests",
+      image: "/media/volunteers-packing.jpg",
+      icon: HeartHandshake,
+      badge:
+        sidebarCounts.pendingRequestsCount > 0
+          ? `${sidebarCounts.pendingRequestsCount} awaiting decision`
+          : "All caught up",
+      highlight: sidebarCounts.pendingRequestsCount > 0,
+      href: "/dashboard/business/requests",
     },
     {
-      key: "status",
-      header: "Status",
-      render: (a) => (
-        <StatusIndicator
-          label={a.status.replace(/_/g, " ")}
-          tone={
-            a.status === "delivered" || a.status === "confirmed" || a.status === "accepted"
-              ? "success"
-              : a.status === "awaiting_safety_approval"
-              ? "danger"
-              : "warning"
-          }
-        />
-      ),
+      title: "AI Assistant",
+      subtitle: "Ask questions, plan surplus & explain match results",
+      image: "/media/prepared-meals.jpg",
+      icon: Sparkles,
+      badge: "Smart help",
+      href: "/dashboard/business/assistant",
     },
   ];
 
   return (
-    <RoleGuard allowedRoles={["business", "admin"]}>
-      <AppShell
-        title={`Welcome, ${user?.organization_name || "Business Partner"}`}
-        subtitle="Track surplus inventory, respond to upcoming expiry alerts, and review recipient matches."
-        actions={
-          <>
-            <Link href="/dashboard/business/inventory">
-              <Button variant="outline">
-                <Boxes className="h-4 w-4" />
-                Manage Inventory
-              </Button>
-            </Link>
-            <Button onClick={() => setAddModalOpen(true)}>
-              <Plus className="h-4 w-4" />
-              Add Surplus
-            </Button>
-          </>
-        }
-      >
-        {errorMsg ? (
-          <div
-            role="alert"
-            className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-200 bg-danger-bg px-4 py-3 text-sm text-danger"
-          >
-            <div className="flex items-center gap-2.5">
-              <AlertTriangle className="h-5 w-5 shrink-0" />
-              <span>{errorMsg}</span>
-            </div>
-            <Button size="sm" variant="outline" onClick={() => void loadData()}>
-              Retry
-            </Button>
-          </div>
-        ) : null}
+    <BusinessPageTransition>
+      <BusinessErrorBanner
+        message={errorMsg}
+        onRetry={() => refresh()}
+        retrying={refreshing}
+      />
 
-        {loading && lots.length === 0 ? (
-          <DashboardSkeleton />
-        ) : (
-          <>
-            {/* 4 Compact KPI Cards */}
-            <section aria-label="Key metrics" className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              <KpiCard
-                label="Total Surplus"
-                value={`${metrics.totalKg} kg`}
-                helper={`${lots.length} total batch${lots.length === 1 ? "" : "es"}`}
-                icon={Package}
-                tone="forest"
-              />
-              <KpiCard
-                label="Available Inventory"
-                value={`${metrics.availableKg} kg`}
-                helper={`${metrics.availableCount} active listing${metrics.availableCount === 1 ? "" : "s"}`}
-                icon={Boxes}
-                tone="emerald"
-              />
-              <KpiCard
-                label="Successfully Donated"
-                value={`${metrics.donatedKg} kg`}
-                helper="Confirmed & delivered"
-                icon={CheckCircle2}
-                tone="emerald"
-              />
-              <KpiCard
-                label="Pending Requests"
-                value={metrics.pendingRequests}
-                helper="Awaiting review or pickup"
-                icon={Clock}
-                tone={metrics.pendingRequests > 0 ? "amber" : "forest"}
-              />
-            </section>
+      {loading && lots.length === 0 ? (
+        <DashboardSkeleton />
+      ) : (
+        <>
+          {/* Welcome Header + 6 Animated Metric Counters */}
+          <BusinessControlHeaderAndMetrics
+            metrics={metrics}
+            organizationName={user?.organization_name || "Business Partner"}
+            location={user?.location}
+            lots={lots}
+            allocations={allocations}
+            onQuickAddSurplus={() => openAddSurplus()}
+            onSwitchToIntelligence={() =>
+              router.push("/dashboard/business/assistant")
+            }
+          />
 
-            {/* Expiry Alerts + Recent Inventory Activity */}
-            <div className="grid gap-6 lg:grid-cols-12">
-              <Card className="lg:col-span-5 space-y-4">
-                <div className="flex items-center justify-between gap-2">
-                  <h2 className="sc-section-title">Upcoming Expiry Alerts</h2>
+          {/* Compact Attention Banner (Only shown when real items need attention) */}
+          {sidebarCounts.urgentExpiryCount > 0 ||
+          sidebarCounts.pendingRequestsCount > 0 ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300/80 bg-gradient-to-r from-amber-50 to-[#FAF8F2] px-4 py-3 text-xs text-[#172F28] shadow-2xs">
+              <div className="flex flex-wrap items-center gap-4">
+                {sidebarCounts.urgentExpiryCount > 0 ? (
                   <Link
-                    href="/dashboard/business/inventory"
-                    className="text-xs font-semibold text-emerald hover:text-forest"
+                    href="/dashboard/business/expiry"
+                    className="inline-flex items-center gap-2 font-semibold text-amber-900 hover:underline"
                   >
-                    View all
+                    <Clock className="h-4 w-4 text-amber-700 motion-safe:animate-pulse" />
+                    <span>
+                      {sidebarCounts.urgentExpiryCount} batch
+                      {sidebarCounts.urgentExpiryCount === 1 ? "" : "es"} expiring
+                      within 24 hours
+                    </span>
                   </Link>
-                </div>
-
-                {urgentLots.length === 0 ? (
-                  <EmptyState
-                    icon={Clock}
-                    title="No Urgent Expiries"
-                    description="You have no active items expiring in the next 24 hours."
-                  />
-                ) : (
-                  <div className="space-y-2.5">
-                    {urgentLots.map((lot) => {
-                      const exp = getExpirySummary(lot.expires_at);
-                      return (
-                        <div
-                          key={lot.id}
-                          className="flex items-center justify-between gap-3 rounded-xl border border-amber-200/80 bg-amber-bg/25 p-3"
-                        >
-                          <div className="min-w-0">
-                            <div className="text-sm font-semibold text-forest truncate">
-                              {lot.title}
-                            </div>
-                            <div className="text-xs text-ink-muted">
-                              {lot.quantity_kg} kg • {lot.storage_requirement.replace("_", " ")}
-                            </div>
-                          </div>
-                          <StatusIndicator label={exp.label} tone={exp.tone} />
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                <div className="border-t border-border-subtle pt-4 space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <h3 className="sc-card-title">Recent Inventory Activity</h3>
-                    <Link
-                      href="/dashboard/agent"
-                      className="inline-flex items-center gap-1 text-xs font-semibold text-emerald hover:text-forest"
-                    >
-                      <Sparkles className="h-3.5 w-3.5" />
-                      Ask AI
-                    </Link>
-                  </div>
-                  {lots.length === 0 ? (
-                    <p className="text-xs text-ink-muted">
-                      Add your first surplus batch to start automatic matching.
-                    </p>
-                  ) : (
-                    <div className="space-y-2">
-                      {lots.slice(0, 4).map((lot) => (
-                        <div
-                          key={lot.id}
-                          className="flex items-center justify-between gap-3 rounded-xl border border-border-subtle bg-canvas/60 px-3 py-2.5 text-xs"
-                        >
-                          <div className="min-w-0">
-                            <div className="font-semibold text-forest truncate">
-                              {lot.title}
-                            </div>
-                            <div className="text-ink-muted">
-                              {lot.quantity_kg} kg • {lot.category.replace("_", " ")}
-                            </div>
-                          </div>
-                          <StatusIndicator
-                            label={lot.status.replace(/_/g, " ")}
-                            tone={getLotStatusTone(lot.status)}
-                          />
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </Card>
-
-              <div className="lg:col-span-7 space-y-6">
-                <LogisticsMap
-                  center={
-                    featuredLot
-                      ? {
-                          lat: featuredLot.pickup_location.lat,
-                          lng: featuredLot.pickup_location.lng,
-                        }
-                      : user
-                      ? { lat: user.location.lat, lng: user.location.lng }
-                      : undefined
-                  }
-                  markers={mapMarkers}
-                  routes={mapRoutes}
-                  primaryRadiusKm={10}
-                  fallbackRadiusKm={
-                    featuredLot?.fallback_activated
-                      ? featuredLot.expanded_radius_km
-                      : undefined
-                  }
-                  onLocationUpdated={loadData}
-                />
-
-                {featuredLot ? (
-                  <FallbackMatcherCard
-                    lot={featuredLot}
-                    allocations={featuredAllocations}
-                    run={featuredRun}
-                  />
+                ) : null}
+                {sidebarCounts.pendingRequestsCount > 0 ? (
+                  <Link
+                    href="/dashboard/business/requests"
+                    className="inline-flex items-center gap-2 font-semibold text-[#245443] hover:underline"
+                  >
+                    <HeartHandshake className="h-4 w-4 text-[#49A078]" />
+                    <span>
+                      {sidebarCounts.pendingRequestsCount} recipient request
+                      {sidebarCounts.pendingRequestsCount === 1 ? "" : "s"}{" "}
+                      waiting for your review
+                    </span>
+                  </Link>
                 ) : null}
               </div>
+              <Link
+                href={
+                  sidebarCounts.pendingRequestsCount > 0
+                    ? "/dashboard/business/requests"
+                    : "/dashboard/business/expiry"
+                }
+                className="inline-flex items-center gap-1 font-semibold text-[#172F28] hover:text-[#245443]"
+              >
+                Review now
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Link>
+            </div>
+          ) : null}
+
+          {/* Quick Actions Grid */}
+          <section aria-label="Quick Actions" className="space-y-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="sc-section-title">Quick Actions</h2>
+                <p className="text-xs text-[#52635B]">
+                  Jump straight into listing food, locating organizations, or reviewing requests.
+                </p>
+              </div>
+              <Link
+                href="/dashboard/business/inventory"
+                className="inline-flex items-center gap-1 text-xs font-semibold text-[#245443] hover:text-[#172F28]"
+              >
+                <Boxes className="h-3.5 w-3.5" />
+                View My Inventory
+              </Link>
             </div>
 
-            {/* Donation History & Recipient Matches */}
-            <Card className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              {quickActions.map((act) => {
+                const Icon = act.icon;
+                const inner = (
+                  <motion.div
+                    whileHover={prefersReduced ? undefined : { y: -3 }}
+                    className={`group relative overflow-hidden rounded-2xl border bg-white p-4 text-left shadow-2xs transition-all hover:shadow-md h-full flex flex-col justify-between ${
+                      act.highlight
+                        ? "border-[#49A078] ring-1 ring-[#B6DC76]/50"
+                        : "border-[#DFDAC8] hover:border-[#49A078]"
+                    }`}
+                  >
+                    <div className="space-y-3">
+                      <div className="relative h-24 w-full overflow-hidden rounded-xl bg-[#EAF4D9]/40">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={act.image}
+                          alt={act.title}
+                          className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
+                        />
+                        <div className="absolute inset-0 bg-gradient-to-t from-[#172F28]/65 via-transparent to-transparent" />
+                        <span className="absolute top-2 right-2 rounded-full bg-[#172F28]/85 px-2.5 py-0.5 text-[10px] font-semibold text-[#B6DC76] backdrop-blur-xs">
+                          {act.badge}
+                        </span>
+                      </div>
+
+                      <div className="flex items-start gap-2.5">
+                        <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#EAF4D9] text-[#245443] group-hover:bg-[#172F28] group-hover:text-[#B6DC76] transition-colors">
+                          <Icon className="h-4 w-4" />
+                        </span>
+                        <div className="min-w-0">
+                          <h3 className="text-sm font-semibold text-[#172F28]">
+                            {act.title}
+                          </h3>
+                          <p className="mt-0.5 text-xs text-[#52635B] leading-snug">
+                            {act.subtitle}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="mt-3 flex items-center justify-end text-[11px] font-semibold text-[#245443] group-hover:text-[#172F28]">
+                      <span>Open</span>
+                      <ArrowRight className="ml-1 h-3 w-3 transition-transform group-hover:translate-x-0.5" />
+                    </div>
+                  </motion.div>
+                );
+
+                return act.onClick ? (
+                  <button
+                    key={act.title}
+                    type="button"
+                    onClick={act.onClick}
+                    className="text-left cursor-pointer"
+                  >
+                    {inner}
+                  </button>
+                ) : (
+                  <Link key={act.title} href={act.href!} className="block">
+                    {inner}
+                  </Link>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Small Recent Activity Summary */}
+          <Card className="border-[#DFDAC8] bg-white/95 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E3DFD0] pb-3">
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#172F28] text-[#B6DC76]">
+                  <Activity className="h-4 w-4" />
+                </span>
                 <div>
-                  <h2 className="sc-section-title">Donation History</h2>
-                  <p className="text-xs text-ink-muted">
-                    Matched recipient organizations and current delivery status.
+                  <h2 className="sc-section-title">Recent Activity Summary</h2>
+                  <p className="text-xs text-[#52635B]">
+                    Latest inventory updates, pickup milestones, and alerts.
                   </p>
                 </div>
-                <Link href="/dashboard/business/inventory">
-                  <Button variant="ghost" size="sm">
-                    Open Inventory Manager
-                    <ArrowRight className="h-4 w-4" />
-                  </Button>
-                </Link>
               </div>
+              <Link href="/dashboard/business/activity">
+                <Button size="sm" variant="outline">
+                  <Bell className="h-3.5 w-3.5" />
+                  View All Updates
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Button>
+              </Link>
+            </div>
 
-              <DataTable
-                rows={allocations.slice(0, 8)}
-                columns={donationColumns}
-                keyExtractor={(a) => a.id}
-                caption="Recent surplus donations and recipient matches"
-                emptyState={
-                  <EmptyState
-                    icon={Package}
-                    title="No Donations Yet"
-                    description="Add surplus inventory to automatically match eligible nearby organizations."
-                    action={
-                      <Button size="sm" onClick={() => setAddModalOpen(true)}>
-                        <Plus className="h-4 w-4" />
-                        Add Surplus
-                      </Button>
-                    }
-                  />
+            {recentSummary.length === 0 ? (
+              <EmptyState
+                icon={Package}
+                title="No Recent Activity Yet"
+                description="Add your first surplus food listing to start matching with verified nearby organizations."
+                action={
+                  <Button size="sm" onClick={() => openAddSurplus()}>
+                    <Plus className="h-4 w-4" />
+                    Add Surplus
+                  </Button>
                 }
               />
-            </Card>
-          </>
-        )}
-
-        <InventoryFormModal
-          open={addModalOpen}
-          onClose={() => setAddModalOpen(false)}
-          onSaved={() => void loadData()}
-        />
-      </AppShell>
-    </RoleGuard>
+            ) : (
+              <div className="grid gap-3 md:grid-cols-2">
+                {recentSummary.map((entry) => {
+                  const Icon =
+                    entry.kind === "delivery"
+                      ? Truck
+                      : entry.kind === "listing"
+                      ? Package
+                      : Bell;
+                  return (
+                    <Link
+                      key={entry.id}
+                      href={entry.href}
+                      className="flex items-start justify-between gap-3 rounded-2xl border border-[#DFDAC8] bg-[#FAF8F2]/80 p-3.5 transition-all hover:border-[#49A078] hover:bg-white"
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#EAF4D9] text-[#245443]">
+                          <Icon className="h-4 w-4" />
+                        </span>
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-[#172F28] truncate">
+                            {entry.title}
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-[#52635B] truncate">
+                            {entry.detail}
+                          </p>
+                          <div className="mt-1 text-[10px] text-[#68756D]">
+                            {new Date(entry.time).toLocaleString()}
+                          </div>
+                        </div>
+                      </div>
+                      <StatusIndicator label={entry.kind} tone={entry.tone} />
+                    </Link>
+                  );
+                })}
+              </div>
+            )}
+          </Card>
+        </>
+      )}
+    </BusinessPageTransition>
   );
 }
